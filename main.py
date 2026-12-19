@@ -1,10 +1,14 @@
-from fastapi import FastAPI
+from fastapi import FastAPI,HTTPException,Request
 import uvicorn
 import time
 from uuid import uuid4
 from schemas import ChatRequest,ChatCompletionResponse
 from contextlib import asynccontextmanager
 import httpx
+from pydantic import ValidationError
+from config import GROQ_MODEL
+from providers.groq import GroqProvider
+
 
 
 @asynccontextmanager
@@ -40,19 +44,39 @@ if __name__ == "__main__":
 
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-def create_chat_completion(request: ChatRequest):
-    return {
-        "id" : f"chatcmpl-{uuid4().hex}",
-        "created": int(time.time()),
-        "model" : request.model,
-        "choices" : [
-            {
-                "index" : 0,
-                "message" : {
-                    "role" : "assistant",
-                    "content" : "Provider integration comes next.",
-                },
-                "finish_reason" : "stop",
-            }
-        ]
-    }
+async def create_chat_completion(http_request: Request,
+                           body : ChatRequest):
+
+    if not GROQ_MODEL:
+        raise HTTPException(
+            status_code=500,
+            detail="The provider model is not configured."
+        )
+
+    if body.model != GROQ_MODEL:
+        raise HTTPException(
+            status_code=400,
+            detail = f"Use the configured model : {GROQ_MODEL}",
+        )
+    provider = GroqProvider(http_request.app.state.http)
+
+    try:
+        return await provider.complete(body)
+
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Groq did not respond before the timeout."
+        ) from exc
+    
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="The request to Groq failed.",
+        ) from exc
+    
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Groq returned an unexpected response."
+        ) from exc

@@ -3,10 +3,25 @@ import uvicorn
 import time
 from uuid import uuid4
 from schemas import ChatRequest,ChatCompletionResponse
+from contextlib import asynccontextmanager
+import httpx
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0),
+    )
+
+    try:
+        yield
+    finally:
+        await app.state.http.aclose()
 
 app = FastAPI(
     title="LLM Gateway",
-    description="An LLM Gateway Router with fallbacks,rate limiting,caching,etc."
+    description="An LLM Gateway Router with fallbacks,rate limiting,caching,etc.",
+    lifespan=lifespan
 )
 
 

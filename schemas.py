@@ -9,3 +9,21 @@ class ChatRequest(BaseModel):
     model : str
     messages : list[ChatMessage] = Field(min_length=1)
     temperature: float = Field(default=0.7,ge=0.0,le=2.0)
+
+class AssistantMessage(BaseModel):
+    role: Literal["assistant"] = "assistant"
+    content : str
+
+class ChatChoice(BaseModel):
+    index : int
+    message: AssistantMessage
+    finish_reason: Literal["stop","length"] | None = None
+
+class ChatCompletionResponse(BaseModel):
+    id : str
+    object : Literal["chat.completion"] = "chat.completion"
+    created : int
+    model : str
+    choices : list[ChatChoice] = Field(min_length=1)
+
+    

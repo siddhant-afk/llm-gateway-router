@@ -6,8 +6,7 @@ from schemas import ChatRequest,ChatCompletionResponse
 from contextlib import asynccontextmanager
 import httpx
 from pydantic import ValidationError
-from config import GROQ_MODEL
-from providers.groq import GroqProvider
+from router import ModelRouter, UnknownModelError
 
 
 
@@ -41,22 +40,18 @@ def health():
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest):
 
-    if not GROQ_MODEL:
-        raise HTTPException(
-            status_code=500,
-            detail="The provider model is not configured."
-        )
-
-    if body.model != GROQ_MODEL:
-        raise HTTPException(
-            status_code=400,
-            detail = f"Use the configured model : {GROQ_MODEL}",
-        )
-    provider = GroqProvider(http_request.app.state.http)
+    
+    router = ModelRouter(http_request.app.state.http)
 
     try:
-        return await provider.complete(body)
+        return await router.complete(body)
 
+    except UnknownModelError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown gateway model : {body.model}"
+        ) from exc
+    
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=504,

@@ -1,6 +1,7 @@
 from httpx import AsyncClient
-
-from providers.groq import GroqProvider
+import httpx
+from config import GROQ_FALLBACK_MODEL, GROQ_MODEL
+from providers.groq import GroqProvider, RETRYABLE_STATUS_CODES
 from schemas import ChatCompletionResponse, ChatRequest
 
 class UnknownModelError(Exception):
@@ -13,16 +14,36 @@ class ModelRouter:
         }
 
         self.routes = {
-            "balanced" : "groq"
+            "balanced" : [model 
+                          for model in (GROQ_MODEL, GROQ_FALLBACK_MODEL)
+                          if model]
         }
 
     async def complete(
             self, request : ChatRequest
     ) -> ChatCompletionResponse:
-        provider_name = self.routes.get(request.model)
 
-        if provider_name is None:
+        models = self.routes.get(request.model)
+
+        if models is None:
             raise UnknownModelError(request.model)
 
-        provider = self.providers[provider_name]
-        return await provider.complete(request)
+        if not models:
+            raise RuntimeError("No models are configrued for this route.")
+
+        last_error = None
+
+        for model in models:
+            try:
+                return await self.providers["groq"].complete(request,model)
+
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                last_error = exc
+
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in RETRYABLE_STATUS_CODES:
+                    raise
+
+                last_error = exc
+
+        raise last_error

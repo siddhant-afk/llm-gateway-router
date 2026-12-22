@@ -15,15 +15,15 @@ class GroqProvider:
     def __init__(self, http_client : httpx.AsyncClient):
         self.http_client = http_client
 
-    async def complete(self, request :ChatRequest) -> ChatCompletionResponse:
+    async def complete(self, request :ChatRequest, model : str) -> ChatCompletionResponse:
 
-        if not GROQ_API_KEY or not GROQ_MODEL:
+        if not GROQ_API_KEY or not model:
             raise RuntimeError(
-                "Set GROQ_API_KEY and GROQ_MODEL in your .env file."
+                "Set GROQ_API_KEY and configure a model."
             )
 
         payload = {
-            "model" : GROQ_MODEL,
+            "model" : model,
             "messages" : [
                 message.model_dump() for message in request.messages
             ],

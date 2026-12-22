@@ -1,4 +1,4 @@
-from fastapi import FastAPI,HTTPException,Request
+from fastapi import FastAPI,HTTPException,Request, Depends
 import uvicorn
 import time
 from uuid import uuid4
@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 import httpx
 from pydantic import ValidationError
 from router import ModelRouter, UnknownModelError
-
+from rate_limiter import enforce_rate_limit
 
 
 @asynccontextmanager
@@ -36,7 +36,9 @@ def health():
 
 
 
-@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
+@app.post("/v1/chat/completions",
+           response_model=ChatCompletionResponse,
+           dependencies=[Depends(enforce_rate_limit)])
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest):
 

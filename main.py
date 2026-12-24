@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 import httpx
 from pydantic import ValidationError
 from router import ModelRouter, UnknownModelError
-from rate_limiter import enforce_rate_limit
+from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
 from config import REDIS_URL
 
@@ -21,6 +21,12 @@ async def lifespan(app: FastAPI):
     redis_client = redis.from_url(
         REDIS_URL,
         decode_responses = True,
+    )
+
+    app.state.rate_limiter = RedisFixedWindowRateLimiter(
+        redis_client,
+        limit=5,
+        window_seconds=60
     )
 
     app.state.http = http_client

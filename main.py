@@ -1,4 +1,4 @@
-from fastapi import FastAPI,HTTPException,Request, Depends
+from fastapi import FastAPI,HTTPException,Request, Depends, Response
 import uvicorn
 import time
 from uuid import uuid4
@@ -10,7 +10,7 @@ from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
 from config import REDIS_URL
-
+from cache import RedisResponseCache
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,6 +31,10 @@ async def lifespan(app: FastAPI):
 
     app.state.http = http_client
     app.state.redis = redis_client
+    app.state.response_cache = RedisResponseCache(
+        redis_client,
+        ttl_seconds=300
+    )
 
     try:
         await redis_client.ping()
@@ -58,13 +62,25 @@ def health():
            response_model=ChatCompletionResponse,
            dependencies=[Depends(enforce_rate_limit)])
 async def create_chat_completion(http_request: Request,
-                           body : ChatRequest):
+                           body : ChatRequest,
+                           http_response : Response):
 
     
     router = ModelRouter(http_request.app.state.http)
 
+    cache = http_request.app.state.response_cache
+    cached_response = await cache.get(body)
+
+    if cached_response is not None:
+        http_response.headers["X-Cache-Status"] = "HIT"
+        return cached_response
+
+    http_response.headers["X-Cache-Status"] = "MISS"
+
     try:
-        return await router.complete(body)
+        result = await router.complete(body)
+        await cache.set(body,result)
+        return result
 
     except UnknownModelError as exc:
         raise HTTPException(

@@ -8,18 +8,30 @@ import httpx
 from pydantic import ValidationError
 from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit
+import redis.asyncio as redis
+from config import REDIS_URL
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http = httpx.AsyncClient(
+    http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(30.0),
     )
 
+    redis_client = redis.from_url(
+        REDIS_URL,
+        decode_responses = True,
+    )
+
+    app.state.http = http_client
+    app.state.redis = redis_client
+
     try:
+        await redis_client.ping()
         yield
     finally:
-        await app.state.http.aclose()
+        await redis_client.aclose()
+        await http_client.aclose()
 
 app = FastAPI(
     title="LLM Gateway",

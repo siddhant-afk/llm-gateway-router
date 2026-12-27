@@ -25,5 +25,9 @@ class ChatCompletionResponse(BaseModel):
     created : int
     model : str
     choices : list[ChatChoice] = Field(min_length=1)
+    usage : ChatUsage | None = None
 
-    
+class ChatUsage(BaseModel):
+    prompt_tokens : int
+    completion_tokens : int
+    total_tokens : int

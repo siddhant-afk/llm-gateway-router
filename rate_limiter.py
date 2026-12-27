@@ -77,6 +77,7 @@ class RedisFixedWindowRateLimiter:
 
 async def enforce_rate_limit(request :Request,
                              gateway_client : APIClient = Depends(require_gateway_key)) -> None:
+    
     client_key = f"api-client:{gateway_client.id}"
 
     limiter = request.app.state.rate_limiter

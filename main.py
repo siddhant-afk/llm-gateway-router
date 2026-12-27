@@ -199,12 +199,22 @@ async def create_chat_completion(http_request: Request,
 async def get_usage_summary(
     gateway_client : APIClient = Depends(require_gateway_key)
 ):
+
+    month_start = datetime.now(timezone.utc).replace(
+        day=1,
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0
+    )
+
     statement = select(
         func.count(UsageRecord.id),
         func.coalesce(func.sum(UsageRecord.prompt_tokens), 0),
         func.coalesce(func.sum(UsageRecord.completion_tokens), 0),
         func.coalesce(func.sum(UsageRecord.total_tokens),0)
-    ).where(UsageRecord.client_id == gateway_client.id)
+    ).where(UsageRecord.client_id == gateway_client.id,
+            UsageRecord.created_at >= month_start)
 
     async with SessionLocal() as session:
         result = await session.execute(statement)
@@ -214,7 +224,9 @@ async def get_usage_summary(
         request_count=request_count,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=total_tokens
+        total_tokens=total_tokens,
+        monthly_token_limit=gateway_client.monthly_token_limit,
+        remaining_tokens=max(0, gateway_client.monthly_token_limit - total_tokens)
     )
 
 if __name__ == "__main__":

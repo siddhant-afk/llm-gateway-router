@@ -37,3 +37,5 @@ class UsageSummary(BaseModel):
     prompt_tokens : int
     completion_tokens : int
     total_tokens : int
+    monthly_token_limit : int
+    remaining_tokens : int

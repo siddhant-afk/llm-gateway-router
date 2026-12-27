@@ -31,3 +31,9 @@ class ChatUsage(BaseModel):
     prompt_tokens : int
     completion_tokens : int
     total_tokens : int
+
+class UsageSummary(BaseModel):
+    request_count : int
+    prompt_tokens : int
+    completion_tokens : int
+    total_tokens : int

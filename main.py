@@ -2,7 +2,7 @@ from fastapi import FastAPI,HTTPException,Request, Depends, Response
 import uvicorn
 from time import perf_counter
 from uuid import uuid4
-from schemas import ChatRequest,ChatCompletionResponse
+from schemas import ChatRequest,ChatCompletionResponse, UsageSummary
 from contextlib import asynccontextmanager
 import httpx
 from pydantic import ValidationError
@@ -15,7 +15,7 @@ from auth import require_gateway_key
 import logging
 from database import Base, engine, SessionLocal
 from db_models import UsageRecord
-
+from sqlalchemy import func, select
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -168,6 +168,29 @@ async def create_chat_completion(http_request: Request,
         ) from exc
 
 
+@app.get(
+    "/v1/usage",
+    response_model=UsageSummary,
+    dependencies=[Depends(require_gateway_key), Depends(enforce_rate_limit)]
+)
+async def get_usage_summary():
+    statement = select(
+        func.count(UsageRecord.id),
+        func.coalesce(func.sum(UsageRecord.prompt_tokens), 0),
+        func.coalesce(func.sum(UsageRecord.completion_tokens), 0),
+        func.coalesce(func.sum(UsageRecord.total_tokens),0)
+    )
+
+    async with SessionLocal() as session:
+        result = await session.execute(statement)
+        request_count, prompt_tokens, completion_tokens, total_tokens = result.one()
+
+    return UsageSummary(
+        request_count=request_count,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens
+    )
 
 if __name__ == "__main__":
     uvicorn.run("main:app",

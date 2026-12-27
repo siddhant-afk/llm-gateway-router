@@ -170,15 +170,17 @@ async def create_chat_completion(http_request: Request,
 @app.get(
     "/v1/usage",
     response_model=UsageSummary,
-    dependencies=[Depends(require_gateway_key), Depends(enforce_rate_limit)]
+    dependencies=[Depends(enforce_rate_limit)]
 )
-async def get_usage_summary():
+async def get_usage_summary(
+    gateway_client : APIClient = Depends(require_gateway_key)
+):
     statement = select(
         func.count(UsageRecord.id),
         func.coalesce(func.sum(UsageRecord.prompt_tokens), 0),
         func.coalesce(func.sum(UsageRecord.completion_tokens), 0),
         func.coalesce(func.sum(UsageRecord.total_tokens),0)
-    )
+    ).where(UsageRecord.client_id == gateway_client.id)
 
     async with SessionLocal() as session:
         result = await session.execute(statement)

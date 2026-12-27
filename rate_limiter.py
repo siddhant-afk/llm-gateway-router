@@ -4,7 +4,9 @@ from time import monotonic
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 
-from fastapi import HTTPException,Request
+from fastapi import HTTPException,Request, Depends
+from auth import require_gateway_key
+from db_models import APIClient
 
 
 FIXED_WINDOW_SCRIPT = """
@@ -73,12 +75,9 @@ class RedisFixedWindowRateLimiter:
 
 # limiter = FixedWindowRateLimiter(limit = 5, window_seconds=60)
 
-async def enforce_rate_limit(request :Request) -> None:
-    client_key = (
-        request.client.host
-        if request.client is not None
-        else "unknown"
-    )
+async def enforce_rate_limit(request :Request,
+                             gateway_client : APIClient = Depends(require_gateway_key)) -> None:
+    client_key = f"api-client:{gateway_client.id}"
 
     limiter = request.app.state.rate_limiter
 

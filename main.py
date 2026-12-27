@@ -13,7 +13,7 @@ from config import REDIS_URL
 from cache import RedisResponseCache
 from auth import require_gateway_key
 import logging
-from database import Base, engine, SessionLocal
+from database import SessionLocal
 from db_models import UsageRecord
 from sqlalchemy import func, select
 
@@ -51,10 +51,6 @@ async def lifespan(app: FastAPI):
 
     try:
         await redis_client.ping()
-
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-        
         yield
     finally:
         await redis_client.aclose()

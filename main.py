@@ -1,6 +1,6 @@
 from fastapi import FastAPI,HTTPException,Request, Depends, Response
 import uvicorn
-import time
+from time import perf_counter
 from uuid import uuid4
 from schemas import ChatRequest,ChatCompletionResponse
 from contextlib import asynccontextmanager
@@ -12,7 +12,16 @@ import redis.asyncio as redis
 from config import REDIS_URL
 from cache import RedisResponseCache
 from auth import require_gateway_key
+import logging
 
+
+logger = logging.getLogger("llm_gateway.requests")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+logger.addHandler(handler)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -51,7 +60,39 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+@app.middleware("http")
+async def track_request(request : Request, call_next):
+    request_id = uuid4().hex
+    request.state.request_id = request_id
+    started_at = perf_counter()
 
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed_ms = (perf_counter() - started_at) * 1000
+        logger.exception(
+            "request failed request_id=%s method=%s path=%s duration_ms=%.2f",
+            request_id,
+            request.method,
+            request.url.path,
+            elapsed_ms
+        )
+        raise
+
+    elapsed_ms = (perf_counter() - started_at) * 1000
+    response.headers["X-Request-ID"] = request_id
+
+    logger.info(
+        "request completed request_id=%s method=%s path=%s "
+        "status_code=%s duration_ms=%.2f",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed_ms
+    )
+
+    return response
 
 @app.get("/health")
 def health():

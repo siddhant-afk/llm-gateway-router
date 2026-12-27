@@ -36,6 +36,14 @@ class APIClient(Base):
     )
 
     is_active : Mapped[bool] = mapped_column(default=True, nullable=False)
+
+    monthly_token_limit : Mapped[int] = mapped_column(
+        Integer,
+        default=100_000,
+        server_default="100000",
+        nullable=False
+    )
+    
     created_at : Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default= lambda : datetime.now(timezone.utc),

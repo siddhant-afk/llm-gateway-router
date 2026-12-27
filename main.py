@@ -17,6 +17,7 @@ from database import SessionLocal
 from db_models import UsageRecord
 from sqlalchemy import func, select
 from db_models import APIClient
+from datetime import datetime, timezone
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -123,6 +124,29 @@ async def create_chat_completion(http_request: Request,
         return cached_response
 
     http_response.headers["X-Cache-Status"] = "MISS"
+
+    month_start = datetime.now(timezone.utc).replace(
+        day = 1,
+        hour = 0,
+        minute= 0,
+        second= 0,
+        microsecond= 0
+    )
+
+    usage_statement = select(
+        func.coalesce(func.sum(UsageRecord.total_tokens),0)
+    ).where(
+        UsageRecord.client_id == gateway_client.id,
+        UsageRecord.created_at >= month_start
+    )
+    async with SessionLocal() as session:
+        monthly_tokens = await session.scalar(usage_statement)
+
+    if monthly_tokens >= gateway_client.monthly_token_limit:
+        raise HTTPException(
+            status_code=429,
+            detail="Monthly token quota exceeded."
+        )
 
     try:
         result = await router.complete(body)

@@ -13,6 +13,8 @@ from config import REDIS_URL
 from cache import RedisResponseCache
 from auth import require_gateway_key
 import logging
+from database import Base, engine, SessionLocal
+from db_models import UsageRecord
 
 
 logger = logging.getLogger("llm_gateway.requests")
@@ -49,6 +51,10 @@ async def lifespan(app: FastAPI):
 
     try:
         await redis_client.ping()
+
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        
         yield
     finally:
         await redis_client.aclose()
@@ -122,6 +128,17 @@ async def create_chat_completion(http_request: Request,
 
     try:
         result = await router.complete(body)
+
+        if result.usage is not None:
+            async with SessionLocal() as session:
+                usage_record = UsageRecord(
+                    model = result.model,
+                    prompt_tokens = result.usage.prompt_tokens,
+                    completion_tokens = result.usage.completion_tokens,
+                    total_tokens = result.usage.total_tokens
+                )
+                session.add(usage_record)
+                await session.commit()
         await cache.set(body,result)
         return result
  

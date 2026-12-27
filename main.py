@@ -16,6 +16,7 @@ import logging
 from database import SessionLocal
 from db_models import UsageRecord
 from sqlalchemy import func, select
+from db_models import APIClient
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -105,10 +106,11 @@ def health():
 
 @app.post("/v1/chat/completions",
            response_model=ChatCompletionResponse,
-           dependencies=[Depends(require_gateway_key),Depends(enforce_rate_limit)])
+           dependencies=[Depends(enforce_rate_limit)])
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest,
-                           http_response : Response):
+                           http_response : Response,
+                           gateway_client : APIClient = Depends(require_gateway_key)):
 
     
     router = ModelRouter(http_request.app.state.http)
@@ -131,7 +133,8 @@ async def create_chat_completion(http_request: Request,
                     model = result.model,
                     prompt_tokens = result.usage.prompt_tokens,
                     completion_tokens = result.usage.completion_tokens,
-                    total_tokens = result.usage.total_tokens
+                    total_tokens = result.usage.total_tokens,
+                    client_id = gateway_client.id
                 )
                 session.add(usage_record)
                 await session.commit()

@@ -11,6 +11,8 @@ from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
 from config import REDIS_URL
 from cache import RedisResponseCache
+from auth import require_gateway_key
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -60,7 +62,7 @@ def health():
 
 @app.post("/v1/chat/completions",
            response_model=ChatCompletionResponse,
-           dependencies=[Depends(enforce_rate_limit)])
+           dependencies=[Depends(require_gateway_key),Depends(enforce_rate_limit)])
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest,
                            http_response : Response):
@@ -81,7 +83,7 @@ async def create_chat_completion(http_request: Request,
         result = await router.complete(body)
         await cache.set(body,result)
         return result
-
+ 
     except UnknownModelError as exc:
         raise HTTPException(
             status_code=400,

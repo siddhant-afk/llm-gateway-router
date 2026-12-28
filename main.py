@@ -118,7 +118,7 @@ async def create_chat_completion(http_request: Request,
     router = ModelRouter(http_request.app.state.http)
 
     cache = http_request.app.state.response_cache
-    cached_response = await cache.get(body)
+    cached_response = await cache.get(gateway_client.id,body)
 
     if cached_response is not None:
         http_response.headers["X-Cache-Status"] = "HIT"
@@ -163,7 +163,7 @@ async def create_chat_completion(http_request: Request,
                 )
                 session.add(usage_record)
                 await session.commit()
-        await cache.set(body,result)
+        await cache.set(gateway_client.id,body,result)
         return result
  
     except UnknownModelError as exc:

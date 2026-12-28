@@ -21,3 +21,8 @@ async def enforce_client_quota_lock(
             status_code=429,
             detail="Another request for this client is in progress. Try again."
         )
+
+    try:
+        yield
+    finally:
+        await lock.release()

@@ -16,11 +16,14 @@ class RedisResponseCache:
         self.client = client
         self.ttl_seconds = ttl_seconds
 
-    def _key(self,request : ChatRequest) -> str:
-        request_data = request.model_dump(
+    def _key(self, client_id : int, request : ChatRequest) -> str:
+        request_data = {
+            "client_id" : client_id,
+            "request" : request.model_dump(
             mode = "json",
             exclude_none=True
         )
+        }
 
         canonical_json = json.dumps(
             request_data,
@@ -35,10 +38,10 @@ class RedisResponseCache:
         return f"llm-gateway:chat-cache:v1:{digest}"
     
     async def get(
-            self, request : ChatRequest
+            self,client_id : int, request : ChatRequest
     ) -> ChatCompletionResponse | None:
         try:
-            cached_json = await self.client.get(self._key(request))
+            cached_json = await self.client.get(self._key(client_id, request))
         except RedisError:
             logger.warning("Cache read failed; treating it as a miss.")
             return None
@@ -58,10 +61,10 @@ class RedisResponseCache:
             }
         )
 
-    async def set(self, request : ChatRequest, response : ChatCompletionResponse) -> None:
+    async def set(self,client_id : int, request : ChatRequest, response : ChatCompletionResponse) -> None:
         try:
             await self.client.set(
-                self._key(request),
+                self._key(client_id,request),
                 response.model_dump_json(),
                 ex = self.ttl_seconds
             )

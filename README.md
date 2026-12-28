@@ -7,6 +7,7 @@ Built with FastAPI, Redis and SQLAlchemy. It uses [Groq](https://groq.com) first
 ## Features
 
 - **Fallback:** if a model fails, the request moves to the next model, then to the next provider.
+- **Streaming:** answers can be sent as they are written, with the same fallback, quotas and caching.
 - **Retries:** temporary failures are retried with increasing delays, following `Retry-After` when it is short.
 - **Circuit breakers:** a provider that keeps failing is skipped for a while instead of slowing every request.
 - **API clients:** each client has its own key, request limit and monthly token quota. Only a hash of the key is stored.
@@ -96,6 +97,21 @@ Providers without a key are left out. You can also send `temperature` (0 to 2, d
 
 Successful chat responses include `X-Cache-Status` (`HIT` or `MISS`). Responses also carry an `X-Request-ID`, which you can search for in the logs.
 
+### Streaming
+
+Add `"stream": true` to receive the answer as it is written, in the same event format as OpenAI's API:
+
+```bash
+curl -N http://localhost:8000/v1/chat/completions \
+  -H "X-Gateway-Key: $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "balanced", "stream": true, "messages": [{"role": "user", "content": "Write a short poem"}]}'
+```
+
+The stream ends with `data: [DONE]`. If the provider fails halfway, it ends with an event containing `error` instead, and the text so far is incomplete. Failures before the first text are normal HTTP errors.
+
+To also get token counts, send `"stream_options": {"include_usage": true}`. They arrive just before `[DONE]`, if the provider reported them.
+
 ### Other endpoints
 
 | Endpoint | Purpose | Needs a key |
@@ -165,6 +181,8 @@ flowchart TD
 - **Fallback:** any provider failure moves on to the next model, including a rejected key. Statuses 400, 413 and 422 don't, because the request itself is the problem.
 - **Time limit:** model calls get 60 seconds in total, split between the models still to be tried, so one that hangs can't use up the time meant for the others.
 - **Circuit breakers:** a provider is skipped for 15 seconds after three requests in a row in which all its models failed. One trial request then decides whether it is used again.
+- **Streaming:** another model can take over until the first text arrives, and the time limit above applies only until then. After that, an answer may take up to 10 minutes, with no silence longer than 30 seconds.
+- **Interrupted streams:** if the provider fails or the caller disconnects, usage is estimated at four bytes per token, and the answer isn't cached.
 - **Quota lock:** each client makes one model call at a time, so simultaneous requests can't all pass the quota check. Cached answers don't wait.
 
 | File | Contents |
@@ -173,6 +191,7 @@ flowchart TD
 | `router.py`, `circuit_breaker.py` | Routes, fallback, time limit and breakers |
 | `providers/` | Provider calls and shared retry handling |
 | `auth.py`, `rate_limiter.py`, `quota_lock.py` | Client keys and limits |
+| `streaming.py` | Streamed answers |
 | `cache.py` | Response cache |
 | `telemetry.py` | Logs and metrics |
 | `config.py`, `database.py`, `db_models.py`, `migrations/` | Settings and storage |
@@ -185,6 +204,8 @@ Each chat request ends with a summary line, shown here with example values:
 INFO: request completed request_id=9f2c… method=POST path=/v1/chat/completions status_code=200 duration_ms=3120.55 client_id=1 route=balanced cache=miss provider=openrouter model=… attempts=7 fallback=true
 ```
 
+For streamed answers, the line is written when the stream ends. It also shows how it ended (`stream`), the time to the first text (`first_text_ms`), and whether usage was `reported` or `estimated`.
+
 Every provider attempt, failed model and skipped provider also gets its own line with the same request ID. Prompts and answers are not logged.
 
 Main metrics at `/metrics`:
@@ -194,7 +215,9 @@ Main metrics at `/metrics`:
 | `gateway_http_requests_total` | Requests by path and status |
 | `gateway_http_request_duration_seconds` | Response times |
 | `gateway_provider_attempts_total` | Provider calls by model and outcome |
-| `gateway_provider_attempt_duration_seconds` | Provider call times |
+| `gateway_provider_attempt_duration_seconds` | Provider call times (for streams, until the provider starts responding) |
+| `gateway_streams_total` | Streamed answers by how they ended |
+| `gateway_stream_first_text_seconds` | Time to the first text |
 | `gateway_provider_retries_total` | Retries |
 | `gateway_provider_skips_total` | Providers skipped by an open breaker |
 | `gateway_fallbacks_total` | Requests not answered by the first choice |
@@ -211,8 +234,9 @@ The tests use fake providers, a fake Redis and temporary databases, so they need
 
 ## Limitations
 
-- Streaming, tool calls and images are not supported.
+- Tool calls and images are not supported.
 - A request can take a client past its monthly quota, because its size is only known afterwards. The next request is then blocked.
+- Usage of interrupted streams is an estimate, and can be lower than what the provider charges.
 - If saving usage fails, the client still gets its answer, but those tokens don't count towards its quota. They are written to the log.
 - Circuit breakers and metrics are kept in memory, so they reset on restart and are separate for each worker process.
 - `/metrics` needs no key and shows traffic levels and model names. Restrict access to it before making the gateway public.

@@ -10,10 +10,12 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
+from uuid import uuid4
 
 from prometheus_client import Counter, Histogram
+from starlette.datastructures import MutableHeaders
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -67,6 +69,17 @@ FALLBACKS = Counter(
     "Chat requests answered by a model other than the route's first choice",
     ["route", "provider"],
 )
+STREAMS = Counter(
+    "gateway_streams_total",
+    "Streamed answers from providers by how they ended",
+    ["provider", "outcome"],
+)
+FIRST_TEXT = Histogram(
+    "gateway_stream_first_text_seconds",
+    "Time from receiving a request to having the first text of its answer",
+    ["provider"],
+    buckets=DURATION_BUCKETS,
+)
 
 
 @dataclass
@@ -81,6 +94,10 @@ class RequestTrace:
     model: str | None = None
     attempts: int | None = None
     fallback: bool | None = None
+    stream: str | None = None
+    first_text_ms: str | None = None
+    usage: str | None = None
+    started_at: float = field(default_factory=perf_counter)
 
 
 _current_trace: ContextVar[RequestTrace | None] = ContextVar("trace", default=None)
@@ -183,4 +200,73 @@ def record_http_request(
         model=trace.model,
         attempts=trace.attempts,
         fallback=trace.fallback,
+        stream=trace.stream,
+        first_text_ms=trace.first_text_ms,
+        usage=trace.usage,
     )
+
+
+def record_first_text(provider: str) -> None:
+    trace = current_trace()
+    elapsed = perf_counter() - trace.started_at
+    trace.first_text_ms = f"{elapsed * 1000:.2f}"
+    FIRST_TEXT.labels(provider).observe(elapsed)
+
+
+def record_stream_end(provider: str, outcome: str) -> None:
+    current_trace().stream = outcome
+    STREAMS.labels(provider, outcome).inc()
+
+
+class TrackRequests:
+    """ASGI middleware that gives each request an ID, then logs and counts it
+    once the whole response has been sent, including streamed ones."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        trace = start_trace(uuid4().hex)
+        scope.setdefault("state", {})["request_id"] = trace.request_id
+        status = 500
+        error = None
+
+        async def send_with_id(message) -> None:
+            nonlocal status
+
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message.setdefault("headers", [])
+                MutableHeaders(scope=message)["X-Request-ID"] = trace.request_id
+
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception as exc:
+            status, error = 500, exc
+            raise
+        finally:
+            path = scope["path"]
+            route_path = getattr(scope.get("route"), "path", None)
+            app = scope["app"]
+
+            # FastAPI's own pages, such as /docs, don't set a route.
+            if route_path is None and path in {
+                app.docs_url, app.redoc_url, app.openapi_url
+            }:
+                route_path = path
+
+            record_http_request(
+                trace,
+                scope["method"],
+                path,
+                route_path,
+                status,
+                perf_counter() - trace.started_at,
+                error,
+            )

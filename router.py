@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from itertools import groupby
 from time import monotonic
 
@@ -18,6 +19,7 @@ from providers.base import InvalidProviderResponseError
 from providers.groq import GroqProvider
 from providers.openrouter import OpenRouterProvider
 from schemas import ChatCompletionResponse, ChatRequest
+from streaming import ChatStream, StreamLimits
 from telemetry import FALLBACKS, PROVIDER_SKIPS, current_trace, log_event
 
 # These mean the request itself is bad, so another model won't help and the
@@ -31,6 +33,7 @@ class UnknownModelError(Exception):
 class ModelRouter:
     def __init__(self, http_client : AsyncClient, total_timeout : float = 60):
         self.total_timeout = total_timeout
+        self.stream_limits = StreamLimits()
 
         self.providers = {
             "groq" : GroqProvider(http_client),
@@ -65,6 +68,49 @@ class ModelRouter:
         self,
         request: ChatRequest,
     ) -> ChatCompletionResponse:
+        async def call(provider_name : str, model : str) -> ChatCompletionResponse:
+            return await self.providers[provider_name].complete(request, model)
+
+        provider_name, result = await self._first_success(request, call)
+        await self.circuit_breakers[provider_name].record_success()
+        return result
+
+    async def stream(self, request : ChatRequest) -> ChatStream:
+        """Return once an answer has started, which is the last point where
+        another model can take over. The caller must close the result."""
+        async def call(provider_name : str, model : str) -> ChatStream:
+            events = self.providers[provider_name].stream(request, model)
+            started = []
+
+            try:
+                async for event in events:
+                    started.append(event)
+
+                    if event.text or event.finish_reason:
+                        return ChatStream(
+                            provider_name,
+                            request,
+                            started,
+                            events,
+                            self.circuit_breakers[provider_name],
+                            self.stream_limits
+                        )
+
+                raise InvalidProviderResponseError("The stream had no answer.")
+            except BaseException:
+                await events.aclose()
+                raise
+
+        _, stream = await self._first_success(request, call)
+        return stream
+
+    async def _first_success[Result : (ChatCompletionResponse, ChatStream)](
+        self,
+        request : ChatRequest,
+        call : Callable[[str, str], Awaitable[Result]]
+    ) -> tuple[str, Result]:
+        """Try the route's models in order. On success, the caller must report
+        the result to the provider's circuit breaker."""
         route = self.routes.get(request.model)
 
         if route is None:
@@ -106,7 +152,7 @@ class ModelRouter:
 
                     try:
                         result = await self._call(
-                            provider_name, model, request, time_limit
+                            call, provider_name, model, time_limit
                         )
                     except httpx.HTTPStatusError as exc:
                         if exc.response.status_code in REQUEST_ERROR_STATUS_CODES:
@@ -116,8 +162,6 @@ class ModelRouter:
                     except (httpx.RequestError, InvalidProviderResponseError) as exc:
                         last_error = exc
                     else:
-                        await breaker.record_success()
-
                         trace.provider = provider_name
                         trace.model = result.model
                         trace.fallback = (provider_name, model) != first_choice
@@ -125,7 +169,7 @@ class ModelRouter:
                         if trace.fallback:
                             FALLBACKS.labels(request.model, provider_name).inc()
 
-                        return result
+                        return provider_name, result
 
                     log_event(
                         logging.WARNING,
@@ -150,16 +194,16 @@ class ModelRouter:
 
         raise CircuitOpenError("Every provider for this route is unavailable.")
 
-    async def _call(
+    async def _call[Result](
         self,
+        call : Callable[[str, str], Awaitable[Result]],
         provider_name : str,
         model : str,
-        request : ChatRequest,
         time_limit : float
-    ) -> ChatCompletionResponse:
+    ) -> Result:
         try:
             async with asyncio.timeout(time_limit):
-                return await self.providers[provider_name].complete(request, model)
+                return await call(provider_name, model)
         except TimeoutError as exc:
             raise httpx.ReadTimeout(
                 f"{provider_name} used up its time limit."

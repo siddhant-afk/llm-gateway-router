@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import fakeredis
 import httpx
 import pytest
+import uvicorn
 from sqlalchemy.ext.asyncio import create_async_engine
 
 import main
@@ -52,17 +53,55 @@ def completion(model, content="Hello!", total_tokens=10):
     }
 
 
+def stream_chunk(model, text="", finish_reason=None, **extra):
+    return {
+        "id": "upstream-id",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model,
+        "choices": [
+            {"index": 0, "delta": {"content": text}, "finish_reason": finish_reason}
+        ],
+        **extra,
+    }
+
+
+USAGE = completion("any")["usage"]
+
+
+class FakeStream(httpx.AsyncByteStream):
+    """A response body that notices when the gateway closes it."""
+
+    def __init__(self, upstream, parts):
+        self.upstream = upstream
+        self.parts = parts
+        self.closed = False
+
+    def __aiter__(self):
+        return self.parts
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            self.upstream.streams_closed += 1
+
+
 class FakeUpstream:
     """Stands in for Groq and OpenRouter at the HTTP layer.
 
     A step is a status code, a (status code, headers) pair, an exception class,
     a JSON body for a 200, or "hang" to never answer.
     Models answer successfully unless told otherwise.
+
+    For a streamed request, a step can also be a list of parts: text, a dict to
+    send as an event, raw bytes, an exception class to raise, or an
+    asyncio.Event to wait for.
     """
 
     def __init__(self):
         self.requests = []
         self.delay = 0
+        self.streams_closed = 0
         self._queued = {}
         self._always = {}
 
@@ -87,6 +126,14 @@ class FakeUpstream:
         queued = self._queued.get(model)
         step = queued.pop(0) if queued else self._always.get(model, 200)
 
+        if body.get("stream") and step == 200:
+            step = ["Hel", "lo!", stream_chunk(model, "", "stop", usage=USAGE)]
+        if isinstance(step, list):
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=FakeStream(self, self._send_parts(model, step, request)),
+            )
         if step == "hang":
             await asyncio.sleep(60)
         if isinstance(step, dict):
@@ -97,6 +144,21 @@ class FakeUpstream:
             return httpx.Response(200, json=completion(model))
         status, headers = step if isinstance(step, tuple) else (step, {})
         return httpx.Response(status, headers=headers, json={"error": "simulated"})
+
+
+    async def _send_parts(self, model, parts, request):
+        for part in parts:
+            if isinstance(part, asyncio.Event):
+                await part.wait()
+                continue
+            if isinstance(part, type):
+                raise part("simulated failure", request=request)
+            if isinstance(part, str):
+                part = stream_chunk(model, part)
+            if isinstance(part, dict):
+                part = f"data: {json.dumps(part)}\n\n".encode()
+            yield part
+        yield b"data: [DONE]\n\n"
 
 
 @pytest.fixture
@@ -164,6 +226,26 @@ async def api(database, redis_client, model_router, monkeypatch):
             transport=transport, base_url="http://gateway"
         ) as client:
             yield client
+
+
+@pytest.fixture
+async def live_api(api):
+    """The same app on a real server. The in-process client above only returns
+    finished responses, so it can't test arrival times or disconnects."""
+    server = uvicorn.Server(
+        uvicorn.Config(main.app, port=0, lifespan="off", log_level="warning")
+    )
+    task = asyncio.create_task(server.serve())
+    async with asyncio.timeout(5):
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+    port = server.servers[0].sockets[0].getsockname()[1]
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+        yield client
+
+    server.should_exit = True
+    await task
 
 
 @pytest.fixture

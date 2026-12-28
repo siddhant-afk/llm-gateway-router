@@ -21,7 +21,9 @@ class RedisResponseCache:
             "client_id" : client_id,
             "request" : request.model_dump(
             mode = "json",
-            exclude_none=True
+            exclude_none=True,
+            # How an answer is delivered doesn't change the answer.
+            exclude={"stream", "stream_options"}
         )
         }
 

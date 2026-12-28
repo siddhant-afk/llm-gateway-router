@@ -1,12 +1,17 @@
 import asyncio
 import math
 import random
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from typing import Any, Literal
 
 import httpx
+from pydantic import BaseModel
 
-from schemas import ChatCompletionResponse, ChatRequest
+from schemas import ChatCompletionResponse, ChatRequest, ChatUsage
 from telemetry import provider_attempt
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -66,6 +71,87 @@ def _unwrap_error(response: httpx.Response) -> httpx.Response:
     return response
 
 
+@dataclass
+class StreamEvent:
+    """One piece of a streamed answer."""
+
+    id: str
+    created: int
+    model: str
+    text: str = ""
+    reasoning: str = ""
+    finish_reason: str | None = None
+    usage: ChatUsage | None = None
+
+
+class _Delta(BaseModel):
+    content: str | None = None
+    reasoning: str | None = None
+
+
+class _StreamChoice(BaseModel):
+    delta: _Delta
+    finish_reason: Literal["stop", "length"] | None = None
+
+
+class _GroqDetails(BaseModel):
+    error: Any = None
+    usage: ChatUsage | None = None
+
+
+class _StreamPayload(BaseModel):
+    id: str
+    created: int
+    model: str
+    choices: list[_StreamChoice] = []
+    usage: ChatUsage | None = None
+    x_groq: _GroqDetails | None = None  # Groq reports usage and errors here.
+
+
+def _is_event_stream(response: httpx.Response) -> bool:
+    content_type = response.headers.get("Content-Type", "")
+    return response.status_code == 200 and content_type.startswith("text/event-stream")
+
+
+async def _event_data(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Yield the data of each server-sent event, skipping keep-alive comments.
+
+    httpx's aiter_lines() isn't used because it also splits on characters such
+    as U+2028, which can appear inside the JSON.
+    """
+    buffer = b""
+
+    async for received in response.aiter_bytes():
+        *lines, buffer = (buffer + received).split(b"\n")
+
+        for line in lines:
+            if line.startswith(b"data:"):
+                yield line.removeprefix(b"data:").strip()
+
+    if buffer.startswith(b"data:"):
+        yield buffer.removeprefix(b"data:").strip()
+
+
+def _parse_event(data: bytes) -> StreamEvent:
+    # An error sent as an event lacks the required fields, so it fails here too.
+    payload = _StreamPayload.model_validate_json(data)
+    choice = payload.choices[0] if payload.choices else _StreamChoice(delta=_Delta())
+    groq = payload.x_groq or _GroqDetails()
+
+    if groq.error:
+        raise ValueError("The provider stopped the stream early.")
+
+    return StreamEvent(
+        id=payload.id,
+        created=payload.created,
+        model=payload.model,
+        text=choice.delta.content or "",
+        reasoning=choice.delta.reasoning or "",
+        finish_reason=choice.finish_reason,
+        usage=payload.usage or groq.usage,
+    )
+
+
 class ChatProvider:
     """A provider with an OpenAI-style chat completions endpoint."""
 
@@ -76,7 +162,7 @@ class ChatProvider:
     def __init__(self, http_client: httpx.AsyncClient):
         self.http_client = http_client
 
-    async def complete(self, request: ChatRequest, model: str) -> ChatCompletionResponse:
+    def _payload(self, request: ChatRequest, model: str) -> dict:
         if not self.api_key or not model:
             raise RuntimeError(f"Set the {self.name} API key and configure a model.")
 
@@ -89,7 +175,10 @@ class ChatProvider:
         if request.max_completion_tokens is not None:
             payload["max_completion_tokens"] = request.max_completion_tokens
 
-        response = await self._post_with_retries(payload)
+        return payload
+
+    async def complete(self, request: ChatRequest, model: str) -> ChatCompletionResponse:
+        response = await self._post_with_retries(self._payload(request, model))
 
         try:
             return ChatCompletionResponse.model_validate(response.json())
@@ -98,7 +187,58 @@ class ChatProvider:
                 f"{self.name} returned an unexpected response."
             ) from exc
 
-    async def _post_with_retries(self, payload: dict) -> httpx.Response:
+    async def stream(
+        self, request: ChatRequest, model: str
+    ) -> AsyncGenerator[StreamEvent]:
+        """Yield the answer as it arrives. Close the generator when done."""
+        response = await self._post_with_retries(
+            {**self._payload(request, model), "stream": True}, stream=True
+        )
+
+        try:
+            if not _is_event_stream(response):
+                raise InvalidProviderResponseError(f"{self.name} did not send a stream.")
+
+            async with aclosing(_event_data(response)) as events:
+                async for data in events:
+                    if data == b"[DONE]":
+                        return
+
+                    try:
+                        event = _parse_event(data)
+                    except ValueError as exc:
+                        raise InvalidProviderResponseError(
+                            f"{self.name} sent an unusable stream event."
+                        ) from exc
+
+                    yield event
+        finally:
+            await response.aclose()
+
+    async def _send(self, payload: dict, stream: bool) -> httpx.Response:
+        response = await self.http_client.send(
+            self.http_client.build_request(
+                "POST",
+                self.url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json=payload,
+            ),
+            stream=stream,
+        )
+
+        if stream and _is_event_stream(response):
+            return response
+
+        try:
+            await response.aread()
+        finally:
+            await response.aclose()
+
+        return _unwrap_error(response)
+
+    async def _post_with_retries(
+        self, payload: dict, stream: bool = False
+    ) -> httpx.Response:
         provider = self.name.lower()
         model = payload.get("model", "unknown")
 
@@ -108,13 +248,7 @@ class ChatProvider:
 
             try:
                 with provider_attempt(provider, model, attempt + 1) as record:
-                    response = _unwrap_error(
-                        await self.http_client.post(
-                            self.url,
-                            headers={"Authorization": f"Bearer {self.api_key}"},
-                            json=payload,
-                        )
-                    )
+                    response = await self._send(payload, stream)
                     record.outcome = str(response.status_code)
             except httpx.RequestError:
                 if is_last_attempt:

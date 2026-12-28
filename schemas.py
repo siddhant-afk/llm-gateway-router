@@ -5,11 +5,16 @@ class ChatMessage(BaseModel):
     role : Literal["system","user","assistant"]
     content : str = Field(min_length=1)
 
+class StreamOptions(BaseModel):
+    include_usage : bool = False
+
 class ChatRequest(BaseModel):
     model : str
     messages : list[ChatMessage] = Field(min_length=1)
     temperature: float = Field(default=0.7,ge=0.0,le=2.0)
     max_completion_tokens : int | None = Field(default=None, ge=1)
+    stream : bool = False
+    stream_options : StreamOptions | None = None
 
 class AssistantMessage(BaseModel):
     role: Literal["assistant"] = "assistant"

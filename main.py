@@ -1,11 +1,10 @@
 from fastapi import FastAPI,HTTPException,Request, Depends, Response
 from fastapi.responses import JSONResponse
 import uvicorn
-from time import perf_counter
-from uuid import uuid4
+from collections.abc import Iterator
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from schemas import ChatRequest,ChatCompletionResponse, UsageSummary, ModelInfo, ModelListResponse
-from contextlib import asynccontextmanager
+from schemas import ChatRequest,ChatCompletionResponse, ChatUsage, UsageSummary, ModelInfo, ModelListResponse
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 import httpx
 from providers.base import InvalidProviderResponseError
 from router import ModelRouter, UnknownModelError
@@ -19,9 +18,17 @@ from database import DATABASE_ERRORS, SessionLocal
 from db_models import UsageRecord, APIClient
 from sqlalchemy import func, select
 from datetime import datetime, timezone
-from quota_lock import client_quota_lock
+from quota_lock import QuotaLock, client_quota_lock
 from circuit_breaker import CircuitOpenError
-from telemetry import CACHE_LOOKUPS, current_trace, logger, record_http_request, start_trace
+from streaming import ChatStreamResponse, cached_stream_response
+from telemetry import (
+    CACHE_LOOKUPS,
+    TrackRequests,
+    current_trace,
+    logger,
+    record_first_text,
+    record_stream_end
+)
 
 async def check_connections(redis_client : redis.Redis) -> None:
     """Stop at startup if Redis or the database isn't ready to use."""
@@ -101,40 +108,7 @@ async def database_error_handler(request : Request, exc : Exception) -> JSONResp
 for error_type in DATABASE_ERRORS:
     app.add_exception_handler(error_type, database_error_handler)
 
-@app.middleware("http")
-async def track_request(request : Request, call_next):
-    trace = start_trace(uuid4().hex)
-    request.state.request_id = trace.request_id
-    started_at = perf_counter()
-
-    def record(status : int, error : Exception | None = None) -> None:
-        path = request.url.path
-        route_path = getattr(request.scope.get("route"), "path", None)
-
-        # FastAPI's own pages, such as /docs, don't set a route on the request.
-        if route_path is None and path in {app.docs_url, app.redoc_url, app.openapi_url}:
-            route_path = path
-
-        record_http_request(
-            trace,
-            request.method,
-            path,
-            route_path,
-            status,
-            perf_counter() - started_at,
-            error
-        )
-
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        record(500, exc)
-        raise
-
-    response.headers["X-Request-ID"] = trace.request_id
-    record(response.status_code)
-
-    return response
+app.add_middleware(TrackRequests)
 
 @app.get("/health")
 def health():
@@ -162,11 +136,16 @@ async def create_chat_completion(http_request: Request,
     trace.client_id = gateway_client.id
     trace.route = body.model
 
+    include_usage = body.stream_options is not None and body.stream_options.include_usage
     cache = http_request.app.state.response_cache
     cached_response = await cache.get(gateway_client.id,body)
 
     if cached_response is None:
-        async with client_quota_lock(http_request.app.state.redis, gateway_client.id):
+        async with AsyncExitStack() as held:
+            lock = await held.enter_async_context(
+                client_quota_lock(http_request.app.state.redis, gateway_client.id)
+            )
+
             # An identical request may have finished while we waited for the lock.
             cached_response = await cache.get(gateway_client.id,body)
 
@@ -174,23 +153,27 @@ async def create_chat_completion(http_request: Request,
                 http_response.headers["X-Cache-Status"] = "MISS"
                 trace.cache = "miss"
                 CACHE_LOOKUPS.labels("miss").inc()
-                return await complete_and_record(http_request, body, gateway_client)
+                await check_token_quota(gateway_client)
+
+                if not body.stream:
+                    return await complete_and_record(http_request, body, gateway_client)
+
+                return await stream_and_record(
+                    http_request, body, gateway_client, include_usage, lock, held
+                )
 
     http_response.headers["X-Cache-Status"] = "HIT"
     trace.cache = "hit"
     trace.model = cached_response.model
     CACHE_LOOKUPS.labels("hit").inc()
+
+    if body.stream:
+        return cached_stream_response(cached_response, include_usage)
+
     return cached_response
 
 
-async def complete_and_record(http_request : Request,
-                              body : ChatRequest,
-                              gateway_client : APIClient) -> ChatCompletionResponse:
-    """Check the quota, call a model, then record usage and cache the answer."""
-
-    router = http_request.app.state.router
-    cache = http_request.app.state.response_cache
-
+async def check_token_quota(gateway_client : APIClient) -> None:
     month_start = datetime.now(timezone.utc).replace(
         day = 1,
         hour = 0,
@@ -214,66 +197,123 @@ async def complete_and_record(http_request : Request,
             detail="Monthly token quota exceeded."
         )
 
-    try:
-        result = await router.complete(body)
 
-        if result.usage is not None:
-            try:
-                async with SessionLocal() as session:
-                    usage_record = UsageRecord(
-                        model = result.model,
-                        prompt_tokens = result.usage.prompt_tokens,
-                        completion_tokens = result.usage.completion_tokens,
-                        total_tokens = result.usage.total_tokens,
-                        client_id = gateway_client.id
-                    )
-                    session.add(usage_record)
-                    await session.commit()
-            except DATABASE_ERRORS:
-                # The answer is already paid for, so return it. The log line
-                # holds what is needed to correct the client's usage.
-                logger.exception(
-                    "usage not recorded request_id=%s client_id=%s model=%s "
-                    "prompt_tokens=%s completion_tokens=%s",
-                    http_request.state.request_id,
-                    gateway_client.id,
-                    result.model,
-                    result.usage.prompt_tokens,
-                    result.usage.completion_tokens
-                )
-        await cache.set(gateway_client.id,body,result)
-        return result
+async def record_usage(gateway_client : APIClient, model : str, usage : ChatUsage) -> None:
+    try:
+        async with SessionLocal() as session:
+            usage_record = UsageRecord(
+                model = model,
+                prompt_tokens = usage.prompt_tokens,
+                completion_tokens = usage.completion_tokens,
+                total_tokens = usage.total_tokens,
+                client_id = gateway_client.id
+            )
+            session.add(usage_record)
+            await session.commit()
+    except DATABASE_ERRORS:
+        # The answer is already paid for, so return it. The log line
+        # holds what is needed to correct the client's usage.
+        logger.exception(
+            "usage not recorded request_id=%s client_id=%s model=%s "
+            "prompt_tokens=%s completion_tokens=%s",
+            current_trace().request_id,
+            gateway_client.id,
+            model,
+            usage.prompt_tokens,
+            usage.completion_tokens
+        )
+
+
+@contextmanager
+def provider_errors_as_http(body : ChatRequest) -> Iterator[None]:
+    """Turn a failure to get an answer into the matching HTTP error."""
+    try:
+        yield
 
     except CircuitOpenError as exc:
         raise HTTPException(
             status_code=503,
             detail="Model providers are temporarily unavailable. Try again shortly."
         ) from exc
- 
+
     except UnknownModelError as exc:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown gateway model : {body.model}"
         ) from exc
-    
+
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=504,
             detail="The model provider did not respond before the timeout."
         ) from exc
-    
+
     except httpx.HTTPError as exc:
-        
         raise HTTPException(
             status_code=502,
             detail="The request to the model provider failed.",
         ) from exc
-    
+
     except InvalidProviderResponseError as exc:
         raise HTTPException(
             status_code=502,
             detail="The model provider returned an unexpected response."
         ) from exc
+
+
+async def complete_and_record(http_request : Request,
+                              body : ChatRequest,
+                              gateway_client : APIClient) -> ChatCompletionResponse:
+    """Call a model, then record usage and cache the answer."""
+
+    with provider_errors_as_http(body):
+        result = await http_request.app.state.router.complete(body)
+
+    if result.usage is not None:
+        await record_usage(gateway_client, result.model, result.usage)
+
+    await http_request.app.state.response_cache.set(gateway_client.id,body,result)
+    return result
+
+
+async def stream_and_record(http_request : Request,
+                            body : ChatRequest,
+                            gateway_client : APIClient,
+                            include_usage : bool,
+                            lock : QuotaLock,
+                            held : AsyncExitStack) -> ChatStreamResponse:
+    """Start streaming an answer. Usage is recorded, the answer cached and the
+    lock released when the stream ends, whether or not it was completed."""
+
+    with provider_errors_as_http(body):
+        stream = await http_request.app.state.router.stream(body)
+
+    trace = current_trace()
+    record_first_text(stream.provider)
+
+    # The response outlives the endpoint, so it takes over the lock.
+    held_by_response = held.pop_all()
+
+    async def save() -> None:
+        record_stream_end(stream.provider, stream.outcome)
+        trace.usage = "estimated" if stream.usage is None else "reported"
+        await record_usage(gateway_client, stream.model, stream.usage_or_estimate())
+
+        if stream.outcome == "completed":
+            await http_request.app.state.response_cache.set(
+                gateway_client.id, body, stream.to_response()
+            )
+
+    async def finish() -> None:
+        async with held_by_response:
+            try:
+                await stream.close()
+            finally:
+                await save()
+
+    return ChatStreamResponse(
+        stream, include_usage, on_text=lock.renew, on_finish=finish
+    )
 
 
 @app.get(

@@ -40,3 +40,12 @@ class UsageSummary(BaseModel):
     total_tokens : int
     monthly_token_limit : int
     remaining_tokens : int
+
+class ModelInfo(BaseModel):
+    id : str
+    object : Literal["model"] = "model"
+    owned_by : str = "llm-gateway"
+
+class ModelListResponse(BaseModel):
+    object : Literal["list"] = "list"
+    data : list[ModelInfo]

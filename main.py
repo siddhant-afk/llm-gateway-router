@@ -2,7 +2,7 @@ from fastapi import FastAPI,HTTPException,Request, Depends, Response
 import uvicorn
 from time import perf_counter
 from uuid import uuid4
-from schemas import ChatRequest,ChatCompletionResponse, UsageSummary
+from schemas import ChatRequest,ChatCompletionResponse, UsageSummary, ModelInfo, ModelListResponse
 from contextlib import asynccontextmanager
 import httpx
 from pydantic import ValidationError
@@ -14,9 +14,8 @@ from cache import RedisResponseCache
 from auth import require_gateway_key
 import logging
 from database import SessionLocal
-from db_models import UsageRecord
+from db_models import UsageRecord, APIClient
 from sqlalchemy import func, select
-from db_models import APIClient
 from datetime import datetime, timezone
 from quota_lock import enforce_client_quota_lock
 from circuit_breaker import CircuitOpenError
@@ -235,8 +234,28 @@ async def get_usage_summary(
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         monthly_token_limit=gateway_client.monthly_token_limit,
-        remaining_tokens=max(0, gateway_client.monthly_token_limit - total_tokens)
+        remaining_tokens=max(0, gateway_client.monthly_token_limit - total_tokens))
+
+
+@app.get(
+    "/v1/models",
+    response_model=ModelListResponse,
+    dependencies=[Depends(enforce_rate_limit)]
+)
+async def list_models(
+    http_request: Request,
+    gateway_client: APIClient = Depends(require_gateway_key)
+) -> ModelListResponse:
+
+    router = http_request.app.state.router
+
+    return ModelListResponse(
+        data = [
+            ModelInfo(id = model_alias)
+            for model_alias in router.routes
+        ]
     )
+
 
 if __name__ == "__main__":
     uvicorn.run("main:app",

@@ -1,13 +1,35 @@
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine
 )
 from sqlalchemy.orm import DeclarativeBase
 
-DATABASE_URL = "sqlite+aiosqlite:///./gateway.db"
+from config import DATABASE_URL, ConfigError
 
-engine = create_async_engine(DATABASE_URL)
+# Some async drivers raise a plain OSError when they can't reach the server.
+DATABASE_ERRORS = (SQLAlchemyError, OSError)
+
+
+def create_engine(url : str) -> AsyncEngine:
+    try:
+        # hide_parameters keeps values such as key hashes out of error logs.
+        return create_async_engine(url, hide_parameters=True)
+    except ModuleNotFoundError as exc:
+        raise ConfigError(
+            f"DATABASE_URL needs the {exc.name} package, which isn't installed."
+        ) from None
+    except (SQLAlchemyError, ValueError):
+        # The original error may contain the URL, and so its password.
+        raise ConfigError(
+            "DATABASE_URL must be a SQLAlchemy URL with an async driver, "
+            "such as sqlite+aiosqlite:///./gateway.db."
+        ) from None
+
+
+engine = create_engine(DATABASE_URL)
 
 SessionLocal = async_sessionmaker(
     bind=engine,
@@ -17,4 +39,3 @@ SessionLocal = async_sessionmaker(
 
 class Base(DeclarativeBase):
     pass
-

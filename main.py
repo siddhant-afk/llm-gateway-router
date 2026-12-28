@@ -1,4 +1,5 @@
 from fastapi import FastAPI,HTTPException,Request, Depends, Response
+from fastapi.responses import JSONResponse
 import uvicorn
 from time import perf_counter
 from uuid import uuid4
@@ -9,14 +10,14 @@ from providers.base import InvalidProviderResponseError
 from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
-from config import REDIS_URL
+from redis.exceptions import RedisError
+from config import REDIS_URL, ConfigError, validate_settings
 from cache import RedisResponseCache
 from auth import require_gateway_key
 import logging
-from database import SessionLocal
+from database import DATABASE_ERRORS, SessionLocal
 from db_models import UsageRecord, APIClient
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime, timezone
 from quota_lock import client_quota_lock
 from circuit_breaker import CircuitOpenError
@@ -29,8 +30,33 @@ handler = logging.StreamHandler()
 handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
 logger.addHandler(handler)
 
+async def check_connections(redis_client : redis.Redis) -> None:
+    """Stop at startup if Redis or the database isn't ready to use."""
+    try:
+        await redis_client.ping()
+    except RedisError as exc:
+        raise ConfigError(
+            f"Can't connect to Redis ({type(exc).__name__}). "
+            "Check that it is running and that REDIS_URL is correct."
+        ) from None
+
+    try:
+        async with SessionLocal() as session:
+            # Naming every column also catches migrations that haven't been run.
+            await session.execute(select(APIClient).limit(1))
+            await session.execute(select(UsageRecord).limit(1))
+    except DATABASE_ERRORS as exc:
+        reason = getattr(exc, "orig", None) or type(exc).__name__
+        raise ConfigError(
+            f"Can't use the database ({reason}). "
+            "Check DATABASE_URL, then run: alembic upgrade head"
+        ) from None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_settings()
+
     http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(30.0),
     )
@@ -55,7 +81,7 @@ async def lifespan(app: FastAPI):
     )
 
     try:
-        await redis_client.ping()
+        await check_connections(redis_client)
         yield
     finally:
         await redis_client.aclose()
@@ -66,6 +92,21 @@ app = FastAPI(
     description="An LLM Gateway Router with fallbacks,rate limiting,caching,etc.",
     lifespan=lifespan
 )
+
+async def database_error_handler(request : Request, exc : Exception) -> JSONResponse:
+    logger.error(
+        "database error request_id=%s path=%s",
+        request.state.request_id,
+        request.url.path,
+        exc_info=exc
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail" : "The database is temporarily unavailable."}
+    )
+
+for error_type in DATABASE_ERRORS:
+    app.add_exception_handler(error_type, database_error_handler)
 
 @app.middleware("http")
 async def track_request(request : Request, call_next):
@@ -178,7 +219,7 @@ async def complete_and_record(http_request : Request,
                     )
                     session.add(usage_record)
                     await session.commit()
-            except SQLAlchemyError:
+            except DATABASE_ERRORS:
                 # The answer is already paid for, so return it. The log line
                 # holds what is needed to correct the client's usage.
                 logger.exception(

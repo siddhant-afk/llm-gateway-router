@@ -11,6 +11,7 @@ os.environ.update(
     OPENROUTER_API_KEY="test-openrouter-key",
     GATEWAY_API_KEY="test-gateway-key",
     REDIS_URL="redis://redis.invalid:6379/0",
+    DATABASE_URL="sqlite+aiosqlite:///:memory:",
 )
 
 import asyncio

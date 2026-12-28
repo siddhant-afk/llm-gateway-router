@@ -36,7 +36,10 @@ class RedisFixedWindowRateLimiter:
         self.limit = limit
         self.window_seconds = window_seconds
 
-    async def allow(self,client_key : str) -> tuple[bool,int]:
+    async def allow(self,client_key : str, limit : int | None = None) -> tuple[bool,int]:
+
+        request_limit = self.limit if limit is None else limit
+
         redis_key = f"llm-gateway:rate-limit:{client_key}"
 
         allowed, retry_after = await self.client.eval(
@@ -44,7 +47,7 @@ class RedisFixedWindowRateLimiter:
             1,
             redis_key,
             self.window_seconds,
-            self.limit
+            request_limit
         )
 
         return bool(allowed), int(retry_after)
@@ -77,13 +80,13 @@ class RedisFixedWindowRateLimiter:
 
 async def enforce_rate_limit(request :Request,
                              gateway_client : APIClient = Depends(require_gateway_key)) -> None:
-    
+                             
     client_key = f"api-client:{gateway_client.id}"
 
     limiter = request.app.state.rate_limiter
 
     try:
-        allowed, retry_after = await limiter.allow(client_key)
+        allowed, retry_after = await limiter.allow(client_key, limit = gateway_client.requests_per_minute)
     except RedisError as exc:
         # Don't call groq if we cannot check the limit.
         raise HTTPException(

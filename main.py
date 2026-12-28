@@ -18,6 +18,7 @@ from db_models import UsageRecord
 from sqlalchemy import func, select
 from db_models import APIClient
 from datetime import datetime, timezone
+from quota_lock import enforce_client_quota_lock
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -107,7 +108,7 @@ def health():
 
 @app.post("/v1/chat/completions",
            response_model=ChatCompletionResponse,
-           dependencies=[Depends(enforce_rate_limit)])
+           dependencies=[Depends(enforce_rate_limit), Depends(enforce_client_quota_lock)])
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest,
                            http_response : Response,

@@ -4,6 +4,8 @@ One API in front of several LLM providers. Applications send chat requests to th
 
 Built with FastAPI, Redis and SQLAlchemy. It uses [Groq](https://groq.com) first and falls back to [OpenRouter](https://openrouter.ai).
 
+**[Try the live demo](https://llm-gateway-router-production.up.railway.app)**: send a prompt, then simulate a Groq outage and watch the gateway switch to OpenRouter. It runs on a free plan, so the first visit may take a moment to load.
+
 ## Features
 
 - **Fallback:** if a model fails, the request moves to the next model, then to the next provider.
@@ -193,10 +195,10 @@ Behind a proxy, set `CLIENT_IP_HEADER` to the header holding the visitor's addre
 
 The public demo fits [Railway](https://railway.com)'s free plan, with two services in one project:
 
-1. **Redis:** a service from the image `redis:8-alpine`, named `redis`, with this start command. It keeps nothing on disk, and closes idle connections so that it can go to sleep:
+1. **Redis:** a service from the image `redis:8-alpine`, named `redis`, with this start command. It closes idle connections, so that both services can go to sleep:
 
    ```bash
-   redis-server --save "" --timeout 60
+   redis-server --timeout 60
    ```
 
 2. **Gateway:** a service from this repository, with a volume mounted at `/data`, a public domain, and these variables:

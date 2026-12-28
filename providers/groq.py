@@ -30,6 +30,9 @@ class GroqProvider:
             "temperature" : request.temperature
         }
 
+        if request.max_completion_tokens is not None:
+            payload["max_completion_tokens"] = request.max_completion_tokens
+
         response = await self._post_with_retries(payload)
 
         return ChatCompletionResponse.model_validate(response.json())

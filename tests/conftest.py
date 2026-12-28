@@ -12,6 +12,7 @@ os.environ.update(
     GATEWAY_API_KEY="test-gateway-key",
     REDIS_URL="redis://redis.invalid:6379/0",
     DATABASE_URL="sqlite+aiosqlite:///:memory:",
+    DEMO_MODE="false",
 )
 
 import asyncio

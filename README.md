@@ -133,6 +133,21 @@ To also get token counts, send `"stream_options": {"include_usage": true}`. They
 | 503 | Redis or the database is unavailable, or every provider's circuit breaker is open |
 | 504 | The provider took too long |
 
+## Demo page
+
+The gateway includes a page that shows which models each request tried, how long the answer took and how many tokens it used. It also has a switch that simulates a Groq outage, so you can watch the fallback happen.
+
+Create a client for it, then start the gateway in demo mode:
+
+```bash
+python -m scripts.create_api_client --name demo --requests-per-minute 60
+DEMO_MODE=true uvicorn main:app
+```
+
+Open `http://localhost:8000/demo` and enter the client's key. The outage switch needs `OPENROUTER_API_KEY`. After three simulated outages in a row, Groq's circuit breaker opens and it is skipped for 15 seconds, even with the switch off.
+
+Keep demo mode off in production, because it lets any client trigger these outages.
+
 ## Managing clients
 
 ```bash
@@ -158,6 +173,7 @@ Settings come from environment variables or `.env`. Environment variables win if
 | `GROQ_FALLBACK_MODEL` | No | Second Groq model |
 | `REDIS_URL` | No | Defaults to `redis://localhost:6379/0` |
 | `DATABASE_URL` | No | Defaults to `sqlite+aiosqlite:///./gateway.db` |
+| `DEMO_MODE` | No | Set to `true` to enable the [demo page](#demo-page). Off by default |
 | `GATEWAY_API_KEY` | No | Used only by `scripts/register_client.py`, to register a key you chose |
 
 ## How it works
@@ -194,6 +210,7 @@ flowchart TD
 | `streaming.py` | Streamed answers |
 | `cache.py` | Response cache |
 | `telemetry.py` | Logs and metrics |
+| `demo.py`, `demo.html` | Demo page and simulated outage |
 | `config.py`, `database.py`, `db_models.py`, `migrations/` | Settings and storage |
 
 ## Monitoring

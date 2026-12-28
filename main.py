@@ -11,7 +11,8 @@ from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
 from redis.exceptions import RedisError
-from config import REDIS_URL, ConfigError, validate_settings
+import demo
+from config import DEMO_MODE, REDIS_URL, ConfigError, validate_settings
 from cache import RedisResponseCache
 from auth import require_gateway_key
 from database import DATABASE_ERRORS, SessionLocal
@@ -59,6 +60,7 @@ async def lifespan(app: FastAPI):
 
     http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(30.0),
+        event_hooks={"request" : [demo.fail_if_groq_is_down]} if DEMO_MODE else None,
     )
 
     redis_client = redis.from_url(
@@ -108,6 +110,10 @@ async def database_error_handler(request : Request, exc : Exception) -> JSONResp
 for error_type in DATABASE_ERRORS:
     app.add_exception_handler(error_type, database_error_handler)
 
+if DEMO_MODE:
+    demo.install(app)
+
+# Added last, so that it wraps everything else.
 app.add_middleware(TrackRequests)
 
 @app.get("/health")

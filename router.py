@@ -133,6 +133,10 @@ class ModelRouter:
                 await breaker.before_call()
             except CircuitOpenError:
                 PROVIDER_SKIPS.labels(provider_name).inc()
+                trace.steps.append({
+                    "provider" : provider_name,
+                    "outcome" : "circuit_open"
+                })
                 log_event(
                     logging.WARNING,
                     "provider skipped",

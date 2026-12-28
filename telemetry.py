@@ -97,6 +97,8 @@ class RequestTrace:
     stream: str | None = None
     first_text_ms: str | None = None
     usage: str | None = None
+    # Every provider call and skip, in order.
+    steps: list[dict] = field(default_factory=list)
     started_at: float = field(default_factory=perf_counter)
 
 
@@ -158,6 +160,12 @@ def provider_attempt(provider: str, model: str, number: int) -> Iterator[Attempt
         if number > 1:
             PROVIDER_RETRIES.labels(provider, model).inc()
 
+        trace.steps.append({
+            "provider": provider,
+            "model": model,
+            "outcome": attempt.outcome,
+            "duration_ms": round(elapsed * 1000),
+        })
         log_event(
             logging.INFO if attempt.outcome == "200" else logging.WARNING,
             "provider attempt",

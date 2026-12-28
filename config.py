@@ -26,6 +26,7 @@ OPENROUTER_CHAT_COMPLETIONS_URL = (
     "https://openrouter.ai/api/v1/chat/completions"
 )
 OPENROUTER_MODEL = "openrouter/free"
+DEMO_MODE = _read("DEMO_MODE", "false").lower() in {"true", "1", "yes", "on"}
 
 
 def _is_redis_url(url : str) -> bool:

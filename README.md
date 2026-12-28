@@ -278,6 +278,33 @@ pytest
 
 The tests use fake providers, a fake Redis and temporary databases, so they need no keys and make no network calls.
 
+## Benchmark
+
+Measured on an Apple M4 with one gateway process, Python 3.14, SQLite and a local Redis. The providers are stand-ins that answer at once, so this shows the gateway's own speed and behaviour, not a model's.
+
+| Speed | Result |
+|---|---|
+| Delay added to a model call | 4.0 ms median, 4.3 ms p95 |
+| Cached answer | 1.9 ms median, 2.3 ms p95 |
+| Model calls, 32 at a time | 435 per second |
+| Cached answers, 32 at a time | 1,857 per second |
+
+| Simulated failures | With | Without |
+|---|---|---|
+| Groq down: requests answered, with and without fallback | 150 of 150 | 0 of 150 |
+| Groq down: average wait, with and without the circuit breaker | 0.96 s | 3.79 s |
+| 30% of provider calls fail at random: requests answered, through the gateway and by one direct call | 1,000 of 1,000 | 719 of 1,000 |
+
+In the outage tests, requests arrive five times a second for 30 seconds. Real models take longer to answer and can fail in other ways, so expect longer waits and some failures in practice.
+
+To run it yourself, which takes about 90 seconds and uses no provider quota:
+
+```bash
+python -m scripts.benchmark
+```
+
+It needs a running Redis. It uses database 15 and stops if that isn't empty; `--redis-url` picks another.
+
 ## Limitations
 
 - Tool calls and images are not supported.

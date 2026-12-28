@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from schemas import ChatCompletionResponse, ChatRequest
+from telemetry import provider_attempt
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
@@ -98,18 +99,23 @@ class ChatProvider:
             ) from exc
 
     async def _post_with_retries(self, payload: dict) -> httpx.Response:
+        provider = self.name.lower()
+        model = payload.get("model", "unknown")
+
         for attempt in range(MAX_ATTEMPTS):
             is_last_attempt = attempt == MAX_ATTEMPTS - 1
             delay = 0.5 * (2 ** attempt)
 
             try:
-                response = _unwrap_error(
-                    await self.http_client.post(
-                        self.url,
-                        headers={"Authorization": f"Bearer {self.api_key}"},
-                        json=payload,
+                with provider_attempt(provider, model, attempt + 1) as record:
+                    response = _unwrap_error(
+                        await self.http_client.post(
+                            self.url,
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            json=payload,
+                        )
                     )
-                )
+                    record.outcome = str(response.status_code)
             except httpx.RequestError:
                 if is_last_attempt:
                     raise

@@ -3,6 +3,7 @@ from fastapi.responses import JSONResponse
 import uvicorn
 from time import perf_counter
 from uuid import uuid4
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from schemas import ChatRequest,ChatCompletionResponse, UsageSummary, ModelInfo, ModelListResponse
 from contextlib import asynccontextmanager
 import httpx
@@ -14,21 +15,13 @@ from redis.exceptions import RedisError
 from config import REDIS_URL, ConfigError, validate_settings
 from cache import RedisResponseCache
 from auth import require_gateway_key
-import logging
 from database import DATABASE_ERRORS, SessionLocal
 from db_models import UsageRecord, APIClient
 from sqlalchemy import func, select
 from datetime import datetime, timezone
 from quota_lock import client_quota_lock
 from circuit_breaker import CircuitOpenError
-
-logger = logging.getLogger("llm_gateway.requests")
-logger.setLevel(logging.INFO)
-logger.propagate = False
-
-handler = logging.StreamHandler()
-handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-logger.addHandler(handler)
+from telemetry import CACHE_LOOKUPS, current_trace, logger, record_http_request, start_trace
 
 async def check_connections(redis_client : redis.Redis) -> None:
     """Stop at startup if Redis or the database isn't ready to use."""
@@ -110,35 +103,36 @@ for error_type in DATABASE_ERRORS:
 
 @app.middleware("http")
 async def track_request(request : Request, call_next):
-    request_id = uuid4().hex
-    request.state.request_id = request_id
+    trace = start_trace(uuid4().hex)
+    request.state.request_id = trace.request_id
     started_at = perf_counter()
+
+    def record(status : int, error : Exception | None = None) -> None:
+        path = request.url.path
+        route_path = getattr(request.scope.get("route"), "path", None)
+
+        # FastAPI's own pages, such as /docs, don't set a route on the request.
+        if route_path is None and path in {app.docs_url, app.redoc_url, app.openapi_url}:
+            route_path = path
+
+        record_http_request(
+            trace,
+            request.method,
+            path,
+            route_path,
+            status,
+            perf_counter() - started_at,
+            error
+        )
 
     try:
         response = await call_next(request)
-    except Exception:
-        elapsed_ms = (perf_counter() - started_at) * 1000
-        logger.exception(
-            "request failed request_id=%s method=%s path=%s duration_ms=%.2f",
-            request_id,
-            request.method,
-            request.url.path,
-            elapsed_ms
-        )
+    except Exception as exc:
+        record(500, exc)
         raise
 
-    elapsed_ms = (perf_counter() - started_at) * 1000
-    response.headers["X-Request-ID"] = request_id
-
-    logger.info(
-        "request completed request_id=%s method=%s path=%s "
-        "status_code=%s duration_ms=%.2f",
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
-        elapsed_ms
-    )
+    response.headers["X-Request-ID"] = trace.request_id
+    record(response.status_code)
 
     return response
 
@@ -146,6 +140,13 @@ async def track_request(request : Request, call_next):
 def health():
     """Return a small response so we can tell whether the API is running."""
     return {"status" : "ok"}
+
+
+@app.get("/metrics")
+def metrics() -> Response:
+    """Totals for Prometheus. Like /health, this needs no key, so it must not
+    include anything about individual clients."""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 
@@ -157,6 +158,10 @@ async def create_chat_completion(http_request: Request,
                            http_response : Response,
                            gateway_client : APIClient = Depends(require_gateway_key)):
 
+    trace = current_trace()
+    trace.client_id = gateway_client.id
+    trace.route = body.model
+
     cache = http_request.app.state.response_cache
     cached_response = await cache.get(gateway_client.id,body)
 
@@ -167,9 +172,14 @@ async def create_chat_completion(http_request: Request,
 
             if cached_response is None:
                 http_response.headers["X-Cache-Status"] = "MISS"
+                trace.cache = "miss"
+                CACHE_LOOKUPS.labels("miss").inc()
                 return await complete_and_record(http_request, body, gateway_client)
 
     http_response.headers["X-Cache-Status"] = "HIT"
+    trace.cache = "hit"
+    trace.model = cached_response.model
+    CACHE_LOOKUPS.labels("hit").inc()
     return cached_response
 
 

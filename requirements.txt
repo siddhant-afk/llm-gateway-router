@@ -6,3 +6,4 @@ redis
 sqlalchemy[asyncio]
 aiosqlite
 alembic
+prometheus-client

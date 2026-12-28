@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from itertools import groupby
 from time import monotonic
 
@@ -17,6 +18,7 @@ from providers.base import InvalidProviderResponseError
 from providers.groq import GroqProvider
 from providers.openrouter import OpenRouterProvider
 from schemas import ChatCompletionResponse, ChatRequest
+from telemetry import FALLBACKS, PROVIDER_SKIPS, current_trace, log_event
 
 # These mean the request itself is bad, so another model won't help and the
 # provider isn't at fault.
@@ -71,6 +73,8 @@ class ModelRouter:
         if not route:
             raise RuntimeError("No models are configured for this route.")
 
+        trace = current_trace()
+        first_choice = route[0]
         deadline = monotonic() + self.total_timeout
         models_left = len(route)
         last_error = None
@@ -82,6 +86,14 @@ class ModelRouter:
             try:
                 await breaker.before_call()
             except CircuitOpenError:
+                PROVIDER_SKIPS.labels(provider_name).inc()
+                log_event(
+                    logging.WARNING,
+                    "provider skipped",
+                    request_id=trace.request_id,
+                    provider=provider_name,
+                    reason="circuit_open"
+                )
                 models_left -= len(models)
                 continue
 
@@ -105,7 +117,24 @@ class ModelRouter:
                         last_error = exc
                     else:
                         await breaker.record_success()
+
+                        trace.provider = provider_name
+                        trace.model = result.model
+                        trace.fallback = (provider_name, model) != first_choice
+
+                        if trace.fallback:
+                            FALLBACKS.labels(request.model, provider_name).inc()
+
                         return result
+
+                    log_event(
+                        logging.WARNING,
+                        "model failed",
+                        request_id=trace.request_id,
+                        provider=provider_name,
+                        model=model,
+                        error=type(last_error).__name__
+                    )
 
                 # Counted once per request, and only if all its models failed.
                 await breaker.record_failure()

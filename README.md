@@ -1,0 +1,219 @@
+# LLM Gateway
+
+One API in front of several LLM providers. Applications send chat requests to the gateway with their own key, and it handles provider failures, usage limits, caching and monitoring.
+
+Built with FastAPI, Redis and SQLAlchemy. It uses [Groq](https://groq.com) first and falls back to [OpenRouter](https://openrouter.ai).
+
+## Features
+
+- **Fallback:** if a model fails, the request moves to the next model, then to the next provider.
+- **Retries:** temporary failures are retried with increasing delays, following `Retry-After` when it is short.
+- **Circuit breakers:** a provider that keeps failing is skipped for a while instead of slowing every request.
+- **API clients:** each client has its own key, request limit and monthly token quota. Only a hash of the key is stored.
+- **Caching:** a client's repeated requests are answered from Redis for 5 minutes, without using its token quota.
+- **Monitoring:** logs carry a request ID, and `/metrics` provides Prometheus totals.
+
+## Setup
+
+You need **Python 3.14 or newer**, a running Redis server, and an API key for Groq, OpenRouter or both.
+
+1. Install the dependencies, from the project folder:
+
+   ```bash
+   python3.14 -m venv venv
+   source venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+2. Create your settings file, then add at least one provider key to it:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+3. Create the database:
+
+   ```bash
+   alembic upgrade head
+   ```
+
+4. Create an API client. Its key is shown only once, so copy it:
+
+   ```bash
+   python -m scripts.create_api_client --name my-app
+   ```
+
+5. Start the gateway:
+
+   ```bash
+   uvicorn main:app
+   ```
+
+It runs at `http://localhost:8000`, with interactive API docs at `/docs`. If a setting is wrong, or Redis or the database isn't ready, it stops with a message saying what to fix.
+
+## Using the API
+
+Put the client's key in the `X-Gateway-Key` header:
+
+```bash
+export GATEWAY_KEY="gw_..."
+```
+
+### Chat
+
+```bash
+curl -i http://localhost:8000/v1/chat/completions \
+  -H "X-Gateway-Key: $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "balanced", "messages": [{"role": "user", "content": "Name one planet"}]}'
+```
+
+```json
+{
+  "id": "chatcmpl-5f8995c6-138d-414e-ac23-b5d452d85cef",
+  "object": "chat.completion",
+  "created": 1798477930,
+  "model": "openai/gpt-oss-120b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {"role": "assistant", "content": "Mars."},
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {"prompt_tokens": 74, "completion_tokens": 47, "total_tokens": 121}
+}
+```
+
+`model` is a gateway route rather than a provider's model name. The response shows which model answered.
+
+| Route | Models tried, in order |
+|---|---|
+| `balanced` | `GROQ_MODEL`, `GROQ_FALLBACK_MODEL`, then OpenRouter |
+| `openrouter-free` | OpenRouter's free models (`openrouter/free`) |
+
+Providers without a key are left out. You can also send `temperature` (0 to 2, default 0.7) and `max_completion_tokens`.
+
+Successful chat responses include `X-Cache-Status` (`HIT` or `MISS`). Responses also carry an `X-Request-ID`, which you can search for in the logs.
+
+### Other endpoints
+
+| Endpoint | Purpose | Needs a key |
+|---|---|---|
+| `GET /v1/models` | Available routes | Yes |
+| `GET /v1/usage` | This month's requests, tokens and remaining quota | Yes |
+| `GET /health` | Whether the API is running | No |
+| `GET /metrics` | Prometheus metrics | No |
+
+### Errors
+
+| Status | Meaning |
+|---|---|
+| 400 | Unknown route in `model` |
+| 401 | Missing, unknown or deactivated key |
+| 422 | Invalid request body |
+| 429 | Request limit or monthly quota reached, or the client's previous request is still running |
+| 502 | The provider failed, rejected the request or sent an unusable answer |
+| 503 | Redis or the database is unavailable, or every provider's circuit breaker is open |
+| 504 | The provider took too long |
+
+## Managing clients
+
+```bash
+# Create a client with its own limits (defaults: 100,000 tokens and 5 requests)
+python -m scripts.create_api_client --name my-app --monthly-token-limit 500000 --requests-per-minute 30
+
+# Deactivate or reactivate a client by ID
+python -m scripts.set_client_status 1 inactive
+python -m scripts.set_client_status 1 active
+```
+
+Quotas follow calendar months in UTC.
+
+## Configuration
+
+Settings come from environment variables or `.env`. Environment variables win if both are set.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | One provider key is required | Enables Groq |
+| `OPENROUTER_API_KEY` | One provider key is required | Enables OpenRouter |
+| `GROQ_MODEL` | With Groq, unless a fallback is set | First Groq model |
+| `GROQ_FALLBACK_MODEL` | No | Second Groq model |
+| `REDIS_URL` | No | Defaults to `redis://localhost:6379/0` |
+| `DATABASE_URL` | No | Defaults to `sqlite+aiosqlite:///./gateway.db` |
+| `GATEWAY_API_KEY` | No | Used only by `scripts/register_client.py`, to register a key you chose |
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Chat request] --> B[Check API key]
+    B --> C[Check request limit]
+    C --> D{Cached?}
+    D -- Yes --> K[Return answer]
+    D -- No --> E[Take client lock, check token quota]
+    E --> F[Router]
+    F --> G[Groq models]
+    G -- Failed or skipped --> H[OpenRouter]
+    G -- Answered --> J[Save usage, cache answer]
+    H -- Answered --> J
+    J --> K
+```
+
+- **Retries:** each model gets up to three attempts for timeouts, connection errors and statuses 429, 500, 502, 503 and 504. A `Retry-After` of more than 5 seconds skips straight to the next model.
+- **Fallback:** any provider failure moves on to the next model, including a rejected key. Statuses 400, 413 and 422 don't, because the request itself is the problem.
+- **Time limit:** model calls get 60 seconds in total, split between the models still to be tried, so one that hangs can't use up the time meant for the others.
+- **Circuit breakers:** a provider is skipped for 15 seconds after three requests in a row in which all its models failed. One trial request then decides whether it is used again.
+- **Quota lock:** each client makes one model call at a time, so simultaneous requests can't all pass the quota check. Cached answers don't wait.
+
+| File | Contents |
+|---|---|
+| `main.py` | App, endpoints and startup checks |
+| `router.py`, `circuit_breaker.py` | Routes, fallback, time limit and breakers |
+| `providers/` | Provider calls and shared retry handling |
+| `auth.py`, `rate_limiter.py`, `quota_lock.py` | Client keys and limits |
+| `cache.py` | Response cache |
+| `telemetry.py` | Logs and metrics |
+| `config.py`, `database.py`, `db_models.py`, `migrations/` | Settings and storage |
+
+## Monitoring
+
+Each chat request ends with a summary line, shown here with example values:
+
+```
+INFO: request completed request_id=9f2c… method=POST path=/v1/chat/completions status_code=200 duration_ms=3120.55 client_id=1 route=balanced cache=miss provider=openrouter model=… attempts=7 fallback=true
+```
+
+Every provider attempt, failed model and skipped provider also gets its own line with the same request ID. Prompts and answers are not logged.
+
+Main metrics at `/metrics`:
+
+| Metric | Counts |
+|---|---|
+| `gateway_http_requests_total` | Requests by path and status |
+| `gateway_http_request_duration_seconds` | Response times |
+| `gateway_provider_attempts_total` | Provider calls by model and outcome |
+| `gateway_provider_attempt_duration_seconds` | Provider call times |
+| `gateway_provider_retries_total` | Retries |
+| `gateway_provider_skips_total` | Providers skipped by an open breaker |
+| `gateway_fallbacks_total` | Requests not answered by the first choice |
+| `gateway_cache_lookups_total` | Cache hits and misses |
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests use fake providers, a fake Redis and temporary databases, so they need no keys and make no network calls.
+
+## Limitations
+
+- Streaming, tool calls and images are not supported.
+- A request can take a client past its monthly quota, because its size is only known afterwards. The next request is then blocked.
+- If saving usage fails, the client still gets its answer, but those tokens don't count towards its quota. They are written to the log.
+- Circuit breakers and metrics are kept in memory, so they reset on restart and are separate for each worker process.
+- `/metrics` needs no key and shows traffic levels and model names. Restrict access to it before making the gateway public.
+- Only SQLite has been tested. Another database needs its async driver installed, and the migrations checked first.

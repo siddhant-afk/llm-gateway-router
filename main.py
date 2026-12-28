@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from db_models import APIClient
 from datetime import datetime, timezone
 from quota_lock import enforce_client_quota_lock
+from circuit_breaker import CircuitOpenError
 
 logger = logging.getLogger("llm_gateway.requests")
 logger.setLevel(logging.INFO)
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
     )
 
     app.state.http = http_client
+    app.state.router = ModelRouter(http_client)
     app.state.redis = redis_client
     app.state.response_cache = RedisResponseCache(
         redis_client,
@@ -115,7 +117,7 @@ async def create_chat_completion(http_request: Request,
                            gateway_client : APIClient = Depends(require_gateway_key)):
 
     
-    router = ModelRouter(http_request.app.state.http)
+    router = http_request.app.state.router
 
     cache = http_request.app.state.response_cache
     cached_response = await cache.get(gateway_client.id,body)
@@ -165,6 +167,12 @@ async def create_chat_completion(http_request: Request,
                 await session.commit()
         await cache.set(gateway_client.id,body,result)
         return result
+
+    except CircuitOpenError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Provider temporarily unavailable; circuit breaker is open."
+        ) from exc
  
     except UnknownModelError as exc:
         raise HTTPException(

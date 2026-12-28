@@ -3,6 +3,7 @@ import httpx
 from config import GROQ_FALLBACK_MODEL, GROQ_MODEL
 from providers.groq import GroqProvider, RETRYABLE_STATUS_CODES
 from schemas import ChatCompletionResponse, ChatRequest
+from circuit_breaker import CircuitBreaker
 
 class UnknownModelError(Exception):
     pass
@@ -19,31 +20,45 @@ class ModelRouter:
                           if model]
         }
 
-    async def complete(
-            self, request : ChatRequest
-    ) -> ChatCompletionResponse:
+        self.circuit_breaker = CircuitBreaker(failure_threshold=3, reset_timeout=15)
 
+    async def complete(
+        self,
+        request: ChatRequest,
+    ) -> ChatCompletionResponse:
         models = self.routes.get(request.model)
 
         if models is None:
             raise UnknownModelError(request.model)
 
         if not models:
-            raise RuntimeError("No models are configrued for this route.")
+            raise RuntimeError("No models are configured for this route.")
 
-        last_error = None
+        await self.circuit_breaker.before_call()
 
-        for model in models:
-            try:
-                return await self.providers["groq"].complete(request,model)
+        try:
+            last_error = None
 
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                last_error = exc
+            for model in models:
+                try:
+                    result = await self.providers["groq"].complete(request, model)
+                    await self.circuit_breaker.record_success()
+                    return result
 
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in RETRYABLE_STATUS_CODES:
-                    raise
+                except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    last_error = exc
 
-                last_error = exc
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in RETRYABLE_STATUS_CODES:
+                        raise
 
-        raise last_error
+                    last_error = exc
+
+            if last_error is not None:
+                raise last_error
+
+            raise RuntimeError("All configured models failed.")
+
+        except Exception:
+            await self.circuit_breaker.record_failure()
+            raise

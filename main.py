@@ -5,7 +5,7 @@ from uuid import uuid4
 from schemas import ChatRequest,ChatCompletionResponse, UsageSummary, ModelInfo, ModelListResponse
 from contextlib import asynccontextmanager
 import httpx
-from pydantic import ValidationError
+from providers.base import InvalidProviderResponseError
 from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
@@ -16,8 +16,9 @@ import logging
 from database import SessionLocal
 from db_models import UsageRecord, APIClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime, timezone
-from quota_lock import enforce_client_quota_lock
+from quota_lock import client_quota_lock
 from circuit_breaker import CircuitOpenError
 
 logger = logging.getLogger("llm_gateway.requests")
@@ -109,23 +110,35 @@ def health():
 
 @app.post("/v1/chat/completions",
            response_model=ChatCompletionResponse,
-           dependencies=[Depends(enforce_rate_limit), Depends(enforce_client_quota_lock)])
+           dependencies=[Depends(enforce_rate_limit)])
 async def create_chat_completion(http_request: Request,
                            body : ChatRequest,
                            http_response : Response,
                            gateway_client : APIClient = Depends(require_gateway_key)):
 
-    
-    router = http_request.app.state.router
-
     cache = http_request.app.state.response_cache
     cached_response = await cache.get(gateway_client.id,body)
 
-    if cached_response is not None:
-        http_response.headers["X-Cache-Status"] = "HIT"
-        return cached_response
+    if cached_response is None:
+        async with client_quota_lock(http_request.app.state.redis, gateway_client.id):
+            # An identical request may have finished while we waited for the lock.
+            cached_response = await cache.get(gateway_client.id,body)
 
-    http_response.headers["X-Cache-Status"] = "MISS"
+            if cached_response is None:
+                http_response.headers["X-Cache-Status"] = "MISS"
+                return await complete_and_record(http_request, body, gateway_client)
+
+    http_response.headers["X-Cache-Status"] = "HIT"
+    return cached_response
+
+
+async def complete_and_record(http_request : Request,
+                              body : ChatRequest,
+                              gateway_client : APIClient) -> ChatCompletionResponse:
+    """Check the quota, call a model, then record usage and cache the answer."""
+
+    router = http_request.app.state.router
+    cache = http_request.app.state.response_cache
 
     month_start = datetime.now(timezone.utc).replace(
         day = 1,
@@ -154,23 +167,36 @@ async def create_chat_completion(http_request: Request,
         result = await router.complete(body)
 
         if result.usage is not None:
-            async with SessionLocal() as session:
-                usage_record = UsageRecord(
-                    model = result.model,
-                    prompt_tokens = result.usage.prompt_tokens,
-                    completion_tokens = result.usage.completion_tokens,
-                    total_tokens = result.usage.total_tokens,
-                    client_id = gateway_client.id
+            try:
+                async with SessionLocal() as session:
+                    usage_record = UsageRecord(
+                        model = result.model,
+                        prompt_tokens = result.usage.prompt_tokens,
+                        completion_tokens = result.usage.completion_tokens,
+                        total_tokens = result.usage.total_tokens,
+                        client_id = gateway_client.id
+                    )
+                    session.add(usage_record)
+                    await session.commit()
+            except SQLAlchemyError:
+                # The answer is already paid for, so return it. The log line
+                # holds what is needed to correct the client's usage.
+                logger.exception(
+                    "usage not recorded request_id=%s client_id=%s model=%s "
+                    "prompt_tokens=%s completion_tokens=%s",
+                    http_request.state.request_id,
+                    gateway_client.id,
+                    result.model,
+                    result.usage.prompt_tokens,
+                    result.usage.completion_tokens
                 )
-                session.add(usage_record)
-                await session.commit()
         await cache.set(gateway_client.id,body,result)
         return result
 
     except CircuitOpenError as exc:
         raise HTTPException(
             status_code=503,
-            detail="Provider temporarily unavailable; circuit breaker is open."
+            detail="Model providers are temporarily unavailable. Try again shortly."
         ) from exc
  
     except UnknownModelError as exc:
@@ -182,20 +208,20 @@ async def create_chat_completion(http_request: Request,
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=504,
-            detail="Groq did not respond before the timeout."
+            detail="The model provider did not respond before the timeout."
         ) from exc
     
     except httpx.HTTPError as exc:
         
         raise HTTPException(
             status_code=502,
-            detail="The request to Groq failed.",
+            detail="The request to the model provider failed.",
         ) from exc
     
-    except ValidationError as exc:
+    except InvalidProviderResponseError as exc:
         raise HTTPException(
             status_code=502,
-            detail="Groq returned an unexpected response."
+            detail="The model provider returned an unexpected response."
         ) from exc
 
 

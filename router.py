@@ -1,29 +1,50 @@
-from httpx import AsyncClient
+import asyncio
+from itertools import groupby
+from time import monotonic
+
 import httpx
-from config import GROQ_FALLBACK_MODEL, GROQ_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
-from providers.groq import GroqProvider, RETRYABLE_STATUS_CODES
-from schemas import ChatCompletionResponse, ChatRequest
-from circuit_breaker import CircuitBreaker
+from httpx import AsyncClient
+
+from circuit_breaker import CircuitBreaker, CircuitOpenError
+from config import (
+    GROQ_API_KEY,
+    GROQ_FALLBACK_MODEL,
+    GROQ_MODEL,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL
+)
+from providers.base import InvalidProviderResponseError
+from providers.groq import GroqProvider
 from providers.openrouter import OpenRouterProvider
+from schemas import ChatCompletionResponse, ChatRequest
+
+# These mean the request itself is bad, so another model won't help and the
+# provider isn't at fault.
+REQUEST_ERROR_STATUS_CODES = {400, 413, 422}
+
 
 class UnknownModelError(Exception):
     pass
 
 class ModelRouter:
-    def __init__(self,http_client : AsyncClient):
+    def __init__(self, http_client : AsyncClient, total_timeout : float = 60):
+        self.total_timeout = total_timeout
+
         self.providers = {
             "groq" : GroqProvider(http_client),
             "openrouter" : OpenRouterProvider(http_client)
         }
 
-        balanced_route = [
-            ("groq",model) for model in (GROQ_MODEL,GROQ_FALLBACK_MODEL) if model
-        ]
+        balanced_route = []
+
+        if GROQ_API_KEY:
+            balanced_route += [
+                ("groq",model) for model in (GROQ_MODEL,GROQ_FALLBACK_MODEL) if model
+            ]
 
         if OPENROUTER_API_KEY:
             balanced_route.append(("openrouter", OPENROUTER_MODEL))
 
-        
         self.routes = {
             "balanced" : balanced_route
         }
@@ -33,45 +54,84 @@ class ModelRouter:
                 ("openrouter", OPENROUTER_MODEL)
             ]
 
-        self.circuit_breaker = CircuitBreaker(failure_threshold=3, reset_timeout=15)
+        self.circuit_breakers = {
+            name : CircuitBreaker(failure_threshold=3, reset_timeout=15)
+            for name in self.providers
+        }
 
     async def complete(
         self,
         request: ChatRequest,
     ) -> ChatCompletionResponse:
-        models = self.routes.get(request.model)
+        route = self.routes.get(request.model)
 
-        if models is None:
+        if route is None:
             raise UnknownModelError(request.model)
 
-        if not models:
+        if not route:
             raise RuntimeError("No models are configured for this route.")
 
-        await self.circuit_breaker.before_call()
+        deadline = monotonic() + self.total_timeout
+        models_left = len(route)
+        last_error = None
 
+        for provider_name, entries in groupby(route, key=lambda entry: entry[0]):
+            models = [model for _, model in entries]
+            breaker = self.circuit_breakers[provider_name]
+
+            try:
+                await breaker.before_call()
+            except CircuitOpenError:
+                models_left -= len(models)
+                continue
+
+            try:
+                for model in models:
+                    # Split the remaining time between the remaining models, so
+                    # one that hangs can't use up the time meant for fallbacks.
+                    time_limit = max(0, deadline - monotonic()) / models_left
+                    models_left -= 1
+
+                    try:
+                        result = await self._call(
+                            provider_name, model, request, time_limit
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code in REQUEST_ERROR_STATUS_CODES:
+                            raise
+
+                        last_error = exc
+                    except (httpx.RequestError, InvalidProviderResponseError) as exc:
+                        last_error = exc
+                    else:
+                        await breaker.record_success()
+                        return result
+
+                # Counted once per request, and only if all its models failed.
+                await breaker.record_failure()
+
+            except BaseException:
+                # A bad request or a cancelled call says nothing about the
+                # provider's health, but the recovery probe must be freed.
+                breaker.release_probe()
+                raise
+
+        if last_error is not None:
+            raise last_error
+
+        raise CircuitOpenError("Every provider for this route is unavailable.")
+
+    async def _call(
+        self,
+        provider_name : str,
+        model : str,
+        request : ChatRequest,
+        time_limit : float
+    ) -> ChatCompletionResponse:
         try:
-            last_error = None
-
-            for provider_name, model in models:
-                try:
-                    result = await self.providers[provider_name].complete(request, model)
-                    await self.circuit_breaker.record_success()
-                    return result
-
-                except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                    last_error = exc
-
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code not in RETRYABLE_STATUS_CODES:
-                        raise
-
-                    last_error = exc
-
-            if last_error is not None:
-                raise last_error
-
-            raise RuntimeError("All configured models failed.")
-
-        except Exception:
-            await self.circuit_breaker.record_failure()
-            raise
+            async with asyncio.timeout(time_limit):
+                return await self.providers[provider_name].complete(request, model)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(
+                f"{provider_name} used up its time limit."
+            ) from exc

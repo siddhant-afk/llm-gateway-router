@@ -88,7 +88,7 @@ async def enforce_rate_limit(request :Request,
     try:
         allowed, retry_after = await limiter.allow(client_key, limit = gateway_client.requests_per_minute)
     except RedisError as exc:
-        # Don't call groq if we cannot check the limit.
+        # Don't call a provider if we cannot check the limit.
         raise HTTPException(
             status_code=503,
             detail="Rate limiting is temporarily unavailable."

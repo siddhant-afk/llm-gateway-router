@@ -1,20 +1,34 @@
+import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-from fastapi import Depends, HTTPException, Request
+import redis.asyncio as redis
+from fastapi import HTTPException
+from redis.exceptions import RedisError
 
-from auth import require_gateway_key
-from db_models import APIClient
+logger = logging.getLogger(__name__)
 
-async def enforce_client_quota_lock(
-        request : Request,
-        gateway_client : APIClient = Depends(require_gateway_key)
+
+@asynccontextmanager
+async def client_quota_lock(
+        redis_client : redis.Redis,
+        client_id : int
 ) -> AsyncIterator[None]:
-    lock =request.app.state.redis.lock(
-        f"quota-lock:{gateway_client.id}",
+    """Let each client make one model call at a time, so that concurrent
+    requests can't all pass the quota check before any usage is recorded."""
+    lock = redis_client.lock(
+        f"quota-lock:{client_id}",
         timeout=300
     )
 
-    acquired = await lock.acquire(blocking = True, blocking_timeout = 30)
+    try:
+        acquired = await lock.acquire(blocking = True, blocking_timeout = 30)
+    except RedisError as exc:
+        # Don't call a provider if we cannot protect the quota.
+        raise HTTPException(
+            status_code=503,
+            detail="Quota checking is temporarily unavailable."
+        ) from exc
 
     if not acquired:
         raise HTTPException(
@@ -25,4 +39,8 @@ async def enforce_client_quota_lock(
     try:
         yield
     finally:
-        await lock.release()
+        try:
+            await lock.release()
+        except RedisError:
+            # The work is done, and the lock expires by itself.
+            logger.warning("Could not release the quota lock for client %s.", client_id)

@@ -55,3 +55,7 @@ class CircuitBreaker:
             ):
                 self.state = "open"
                 self.opened_at = monotonic()
+
+    def release_probe(self) -> None:
+        """End a call that showed neither success nor failure."""
+        self.probe_in_flight = False

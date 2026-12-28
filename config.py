@@ -25,7 +25,7 @@ OPENROUTER_API_KEY = _read("OPENROUTER_API_KEY")
 OPENROUTER_CHAT_COMPLETIONS_URL = (
     "https://openrouter.ai/api/v1/chat/completions"
 )
-OPENROUTER_MODEL = "openrouter/free"
+OPENROUTER_MODEL = _read("OPENROUTER_MODEL", "openrouter/free")
 DEMO_MODE = _read("DEMO_MODE", "false").lower() in {"true", "1", "yes", "on"}
 
 

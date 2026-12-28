@@ -9,6 +9,7 @@ os.environ.update(
     GROQ_MODEL="groq-primary",
     GROQ_FALLBACK_MODEL="groq-backup",
     OPENROUTER_API_KEY="test-openrouter-key",
+    OPENROUTER_MODEL="openrouter/free",
     GATEWAY_API_KEY="test-gateway-key",
     REDIS_URL="redis://redis.invalid:6379/0",
     DATABASE_URL="sqlite+aiosqlite:///:memory:",

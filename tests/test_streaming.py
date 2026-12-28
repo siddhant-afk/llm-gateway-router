@@ -215,6 +215,77 @@ async def test_silent_model_falls_back(stream, make_client, model_router, upstre
     assert upstream.streams_closed == 2
 
 
+async def test_silent_model_is_not_given_its_whole_share_of_the_time(
+    stream, make_client, model_router, upstream
+):
+    model_router.first_text_timeout = 0.05
+    upstream.always(PRIMARY, [never()])
+
+    async with asyncio.timeout(3):  # Its share of the 60 seconds would be 20.
+        _, events = await stream(await make_client())
+
+    assert events[0]["model"] == BACKUP
+    assert upstream.models_called == [PRIMARY, BACKUP]
+
+
+async def test_silent_last_model_is_tried_again(
+    stream, make_client, model_router, upstream, caplog, monkeypatch
+):
+    monkeypatch.setattr(main.logger, "propagate", True)
+    monkeypatch.setattr(model_router, "first_text_timeout", 0.05)
+    thinking = stream_chunk("slow-model", "")
+    thinking["choices"][0]["delta"]["reasoning"] = "Hmm"
+    upstream.queue(OPENROUTER, [never()], [thinking, never()])
+
+    def retries():
+        return REGISTRY.get_sample_value(
+            "gateway_provider_retries_total",
+            {"provider": "openrouter", "model": OPENROUTER},
+        ) or 0
+
+    before = retries()
+    _, events = await stream(await make_client(), model="openrouter-free")
+
+    assert text_in(events) == "Hello!"
+    assert upstream.models_called == [OPENROUTER] * 3
+    assert upstream.streams_closed == 3
+    assert retries() - before == 2
+
+    # pytest can capture the same line twice, so repeats are dropped.
+    silent, reasoning = dict.fromkeys(
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("model timed out")
+    )
+    assert "sent=nothing" in silent and "chosen_model" not in silent
+    assert "chosen_model=slow-model sent=reasoning" in reasoning
+
+
+async def test_last_try_gets_all_the_remaining_time(
+    stream, make_client, model_router, upstream
+):
+    model_router.first_text_timeout = 0.05
+    ready = asyncio.Event()
+    upstream.queue(OPENROUTER, [never()], [never()], [ready, "Slow", END])
+    asyncio.get_running_loop().call_later(0.5, ready.set)
+
+    _, events = await stream(await make_client(), model="openrouter-free")
+
+    assert text_in(events) == "Slow"
+
+
+async def test_silence_from_every_model_ends_with_a_timeout(
+    chat, make_client, model_router, upstream
+):
+    model_router.total_timeout = 0.5
+    model_router.first_text_timeout = 0.05
+    upstream.always(OPENROUTER, [never()])
+
+    response = await chat(await make_client(), model="openrouter-free", stream=True)
+
+    assert response.status_code == 504
+    assert upstream.models_called == [OPENROUTER] * 3
+
+
 async def test_failure_of_every_model_is_a_normal_http_error(
     chat, make_client, upstream, redis_client
 ):

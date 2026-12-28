@@ -40,6 +40,7 @@ async def test_balanced_uses_the_primary_groq_model(model_router, upstream):
     assert request.url.host == "api.groq.com"
     assert request.headers["Authorization"] == "Bearer test-groq-key"
     assert body["max_completion_tokens"] == 50
+    assert "reasoning" not in body
 
 
 async def test_openrouter_alias_goes_straight_to_openrouter(
@@ -47,8 +48,9 @@ async def test_openrouter_alias_goes_straight_to_openrouter(
 ):
     await model_router.complete(ask("openrouter-free"))
 
-    request, _ = upstream.requests[0]
+    request, body = upstream.requests[0]
     assert upstream.models_called == [OPENROUTER]
+    assert body["reasoning"] == {"effort": "low"}
     assert request.url.host == "openrouter.ai"
     assert request.headers["Authorization"] == "Bearer test-openrouter-key"
 
@@ -224,6 +226,19 @@ async def test_a_hanging_model_leaves_time_for_fallback(model_router, upstream):
     result = await model_router.complete(ask())
 
     assert result.model == BACKUP
+
+
+@both_providers
+async def test_normal_requests_are_not_cut_off_for_being_slow(
+    model_router, upstream, alias, model
+):
+    model_router.first_text_timeout = 0.05
+    upstream.delay = 0.2
+
+    result = await model_router.complete(ask(alias))
+
+    assert result.model == model
+    assert upstream.models_called == [model]
 
 
 async def test_total_time_is_capped(model_router, upstream):

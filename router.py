@@ -15,24 +15,45 @@ from config import (
     OPENROUTER_API_KEY,
     OPENROUTER_MODEL
 )
-from providers.base import InvalidProviderResponseError
+from providers.base import InvalidProviderResponseError, StreamEvent
 from providers.groq import GroqProvider
 from providers.openrouter import OpenRouterProvider
 from schemas import ChatCompletionResponse, ChatRequest
 from streaming import ChatStream, StreamLimits
-from telemetry import FALLBACKS, PROVIDER_SKIPS, current_trace, log_event
+from telemetry import (
+    FALLBACKS,
+    PROVIDER_RETRIES,
+    PROVIDER_SKIPS,
+    current_trace,
+    log_event
+)
 
 # These mean the request itself is bad, so another model won't help and the
 # provider isn't at fault.
 REQUEST_ERROR_STATUS_CODES = {400, 413, 422}
 
+# How often a stream's last model is tried if it sends no text in time. There is
+# nothing left to fall back to, and openrouter/free may pick another model.
+LAST_MODEL_TRIES = 3
+
 
 class UnknownModelError(Exception):
     pass
 
+
+class ModelTimeoutError(httpx.ReadTimeout):
+    """A model used up the time the gateway allowed it."""
+
+
 class ModelRouter:
-    def __init__(self, http_client : AsyncClient, total_timeout : float = 60):
+    def __init__(
+        self,
+        http_client : AsyncClient,
+        total_timeout : float = 60,
+        first_text_timeout : float = 15
+    ):
         self.total_timeout = total_timeout
+        self.first_text_timeout = first_text_timeout
         self.stream_limits = StreamLimits()
 
         self.providers = {
@@ -68,7 +89,9 @@ class ModelRouter:
         self,
         request: ChatRequest,
     ) -> ChatCompletionResponse:
-        async def call(provider_name : str, model : str) -> ChatCompletionResponse:
+        async def call(
+            provider_name : str, model : str, _ : list[StreamEvent]
+        ) -> ChatCompletionResponse:
             return await self.providers[provider_name].complete(request, model)
 
         provider_name, result = await self._first_success(request, call)
@@ -78,9 +101,10 @@ class ModelRouter:
     async def stream(self, request : ChatRequest) -> ChatStream:
         """Return once an answer has started, which is the last point where
         another model can take over. The caller must close the result."""
-        async def call(provider_name : str, model : str) -> ChatStream:
+        async def call(
+            provider_name : str, model : str, started : list[StreamEvent]
+        ) -> ChatStream:
             events = self.providers[provider_name].stream(request, model)
-            started = []
 
             try:
                 async for event in events:
@@ -101,13 +125,14 @@ class ModelRouter:
                 await events.aclose()
                 raise
 
-        _, stream = await self._first_success(request, call)
+        _, stream = await self._first_success(request, call, streaming=True)
         return stream
 
     async def _first_success[Result : (ChatCompletionResponse, ChatStream)](
         self,
         request : ChatRequest,
-        call : Callable[[str, str], Awaitable[Result]]
+        call : Callable[[str, str, list[StreamEvent]], Awaitable[Result]],
+        streaming : bool = False
     ) -> tuple[str, Result]:
         """Try the route's models in order. On success, the caller must report
         the result to the provider's circuit breaker."""
@@ -153,10 +178,18 @@ class ModelRouter:
                     # one that hangs can't use up the time meant for fallbacks.
                     time_limit = max(0, deadline - monotonic()) / models_left
                     models_left -= 1
+                    tries = 1
+
+                    # Only a stream shows whether an answer has started. A normal
+                    # request may just be writing a long one.
+                    if streaming and models_left:
+                        time_limit = min(time_limit, self.first_text_timeout)
+                    elif streaming:
+                        tries = LAST_MODEL_TRIES
 
                     try:
                         result = await self._call(
-                            call, provider_name, model, time_limit
+                            call, provider_name, model, time_limit, tries
                         )
                     except httpx.HTTPStatusError as exc:
                         if exc.response.status_code in REQUEST_ERROR_STATUS_CODES:
@@ -200,15 +233,43 @@ class ModelRouter:
 
     async def _call[Result](
         self,
-        call : Callable[[str, str], Awaitable[Result]],
+        call : Callable[[str, str, list[StreamEvent]], Awaitable[Result]],
         provider_name : str,
         model : str,
-        time_limit : float
+        time_limit : float,
+        tries : int
     ) -> Result:
-        try:
-            async with asyncio.timeout(time_limit):
-                return await call(provider_name, model)
-        except TimeoutError as exc:
-            raise httpx.ReadTimeout(
-                f"{provider_name} used up its time limit."
-            ) from exc
+        """Call a model, trying again if it's too slow and there are tries left.
+        The last try gets all the remaining time."""
+        deadline = monotonic() + time_limit
+
+        while True:
+            tries -= 1
+            remaining = max(0, deadline - monotonic())
+            limit = min(remaining, self.first_text_timeout) if tries else remaining
+            received : list[StreamEvent] = []
+
+            try:
+                async with asyncio.timeout(limit):
+                    return await call(provider_name, model, received)
+            except TimeoutError as exc:
+                log_event(
+                    logging.WARNING,
+                    "model timed out",
+                    request_id=current_trace().request_id,
+                    provider=provider_name,
+                    model=model,
+                    # openrouter/free only names the model it chose here.
+                    chosen_model=received[0].model if received else None,
+                    sent="reasoning" if any(
+                        event.reasoning for event in received
+                    ) else "nothing",
+                    waited_ms=f"{limit * 1000:.0f}"
+                )
+
+                if limit >= remaining:
+                    raise ModelTimeoutError(
+                        f"{provider_name} used up its time limit."
+                    ) from exc
+
+                PROVIDER_RETRIES.labels(provider_name, model).inc()

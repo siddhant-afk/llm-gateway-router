@@ -117,7 +117,7 @@ curl -i http://localhost:8000/v1/chat/completions \
 | Route | Models tried, in order |
 |---|---|
 | `balanced` | `GROQ_MODEL`, `GROQ_FALLBACK_MODEL`, then OpenRouter |
-| `openrouter-free` | OpenRouter's free models (`openrouter/free`) |
+| `openrouter-free` | `OPENROUTER_MODEL`, by default a random free model |
 
 Providers without a key are left out. You can also send `temperature` (0 to 2, default 0.7) and `max_completion_tokens`.
 
@@ -197,6 +197,7 @@ Settings come from environment variables or `.env`. Environment variables win if
 | `OPENROUTER_API_KEY` | One provider key is required | Enables OpenRouter |
 | `GROQ_MODEL` | With Groq, unless a fallback is set | First Groq model |
 | `GROQ_FALLBACK_MODEL` | No | Second Groq model |
+| `OPENROUTER_MODEL` | No | Defaults to `openrouter/free`, which picks a free model at random. Models without `:free` in their ID cost money |
 | `REDIS_URL` | No | Defaults to `redis://localhost:6379/0` |
 | `DATABASE_URL` | No | Defaults to `sqlite+aiosqlite:///./gateway.db` |
 | `DEMO_MODE` | No | Set to `true` to enable the [demo page](#demo-page). Off by default |
@@ -222,6 +223,8 @@ flowchart TD
 - **Retries:** each model gets up to three attempts for timeouts, connection errors and statuses 429, 500, 502, 503 and 504. A `Retry-After` of more than 5 seconds skips straight to the next model.
 - **Fallback:** any provider failure moves on to the next model, including a rejected key. Statuses 400, 413 and 422 don't, because the request itself is the problem.
 - **Time limit:** model calls get 60 seconds in total, split between the models still to be tried, so one that hangs can't use up the time meant for the others.
+- **Slow starts:** a streamed answer must begin within 15 seconds, or the gateway moves on. The last model gets up to three tries within the time limit, because `openrouter/free` may pick a different model each time. Normal requests can't be checked this way, so they only have the overall limit.
+- **Reasoning:** OpenRouter models are asked for low reasoning effort, so that answers start sooner.
 - **Circuit breakers:** a provider is skipped for 15 seconds after three requests in a row in which all its models failed. One trial request then decides whether it is used again.
 - **Streaming:** another model can take over until the first text arrives, and the time limit above applies only until then. After that, an answer may take up to 10 minutes, with no silence longer than 30 seconds.
 - **Interrupted streams:** if the provider fails or the caller disconnects, usage is estimated at four bytes per token, and the answer isn't cached.
@@ -249,7 +252,7 @@ INFO: request completed request_id=9f2c… method=POST path=/v1/chat/completions
 
 For streamed answers, the line is written when the stream ends. It also shows how it ended (`stream`), the time to the first text (`first_text_ms`), and whether usage was `reported` or `estimated`.
 
-Every provider attempt, failed model and skipped provider also gets its own line with the same request ID. Prompts and answers are not logged.
+Every provider attempt, timeout, failed model and skipped provider also gets its own line with the same request ID. Timeout lines show whether the model sent `reasoning` or `nothing` while the gateway waited. Prompts and answers are not logged.
 
 Main metrics at `/metrics`:
 

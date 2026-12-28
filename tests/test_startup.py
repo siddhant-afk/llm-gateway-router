@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -80,6 +81,19 @@ def test_blank_settings_count_as_missing(monkeypatch):
 
     assert config._read("EXAMPLE") is None
     assert config._read("EXAMPLE", "default") == "default"
+
+
+@pytest.mark.parametrize(
+    "value, model", [("", "openrouter/free"), ("vendor/fast:free", "vendor/fast:free")]
+)
+def test_openrouter_model_can_be_chosen(value, model):
+    result = subprocess.run(
+        [sys.executable, "-c", "import config; print(config.OPENROUTER_MODEL)"],
+        env={**os.environ, "OPENROUTER_MODEL": value},
+        capture_output=True, text=True, check=True,
+    )
+
+    assert result.stdout.strip() == model
 
 
 def test_database_url_comes_from_the_environment():

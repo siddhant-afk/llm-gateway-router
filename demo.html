@@ -265,7 +265,7 @@ function describe(outcome) {
   return /^\d+$/.test(outcome) ? `returned status ${outcome}` : "connection failed";
 }
 
-function showRoute(trace) {
+function showRoute(trace, succeeded) {
   $("route").replaceChildren();
   if (trace.cache === "hit") {
     addStep("good", "Cache", "Answered from the cache, so no model was called");
@@ -289,7 +289,7 @@ function showRoute(trace) {
     const last = group.steps.at(-1);
     const count = group.steps.length;
     const tries = count === 1 ? "1 attempt" : `${count} attempts`;
-    const answered = last.outcome === "200" && index === groups.length - 1;
+    const answered = succeeded && last.outcome === "200" && index === groups.length - 1;
     if (answered) addStep("good", `${provider}: ${group.model}`, `Answered after ${tries}`);
     else if (last.outcome === "200") addStep("bad", `${provider}: ${group.model}`, "Sent no usable answer");
     else addStep("bad", `${provider}: ${group.model}`, `Failed after ${tries}: ${describe(last.outcome)}`);
@@ -361,7 +361,7 @@ $("ask").addEventListener("submit", async (event) => {
       }),
     });
     trace = JSON.parse(response.headers.get("X-Demo-Trace") ?? "null");
-    if (trace) showRoute(trace);
+    if (trace) showRoute(trace, response.ok);
     else $("route").replaceChildren();
     if (!response.ok) throw new Error(await explain(response));
 

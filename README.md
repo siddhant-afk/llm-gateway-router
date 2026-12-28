@@ -14,7 +14,33 @@ Built with FastAPI, Redis and SQLAlchemy. It uses [Groq](https://groq.com) first
 - **Caching:** a client's repeated requests are answered from Redis for 5 minutes, without using its token quota.
 - **Monitoring:** logs carry a request ID, and `/metrics` provides Prometheus totals.
 
-## Setup
+## Quick start with Docker
+
+This starts the gateway and Redis together. You need Docker and an API key for Groq, OpenRouter or both.
+
+1. Create your settings file, then add at least one provider key to it:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Start everything, with the [demo page](#demo-page) turned on:
+
+   ```bash
+   DEMO_MODE=true docker compose up --build
+   ```
+
+3. In another terminal, create an API client and copy its key:
+
+   ```bash
+   docker compose exec gateway python -m scripts.create_api_client --name demo --requests-per-minute 60
+   ```
+
+Open `http://localhost:8000/demo` and enter the key. If port 8000 is taken, set another with `GATEWAY_PORT=8080`.
+
+Clients and usage are kept in a Docker volume, so they survive restarts. `docker compose down` stops everything, and `docker compose down -v` also deletes that data.
+
+## Setup without Docker
 
 You need **Python 3.14 or newer**, a running Redis server, and an API key for Groq, OpenRouter or both.
 
@@ -257,6 +283,7 @@ The tests use fake providers, a fake Redis and temporary databases, so they need
 - If saving usage fails, the client still gets its answer, but those tokens don't count towards its quota. They are written to the log.
 - Circuit breakers and metrics are kept in memory, so they reset on restart and are separate for each worker process.
 - `/metrics` needs no key and shows traffic levels and model names. Restrict access to it before making the gateway public.
+- The Docker setup is for trying the gateway on one computer. A public deployment also needs HTTPS in front of it.
 - Only SQLite has been tested. Another database needs its async driver installed, and the migrations checked first.
 
 ## Licence

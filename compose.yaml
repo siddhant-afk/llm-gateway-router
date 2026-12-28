@@ -1,0 +1,28 @@
+services:
+  gateway:
+    build: .
+    env_file: .env
+    environment:
+      # These replace any values in .env, which are meant for running locally.
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: sqlite+aiosqlite:////data/gateway.db
+      DEMO_MODE: ${DEMO_MODE:-false}
+    ports:
+      # Only reachable from this computer, because /metrics needs no key.
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    volumes:
+      - gateway-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  gateway-data:

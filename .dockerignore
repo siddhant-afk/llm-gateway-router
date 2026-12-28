@@ -1,0 +1,11 @@
+# Only what the gateway needs goes into the image, so that .env, databases and
+# anything else added later stay out by default.
+*
+!*.py
+!demo.html
+!requirements.txt
+!alembic.ini
+!migrations
+!providers
+!scripts
+**/__pycache__

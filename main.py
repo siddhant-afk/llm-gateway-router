@@ -1,3 +1,6 @@
+import asyncio
+import secrets
+from time import monotonic
 from fastapi import FastAPI,HTTPException,Request, Depends, Response
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -10,17 +13,20 @@ from providers.base import InvalidProviderResponseError
 from router import ModelRouter, UnknownModelError
 from rate_limiter import enforce_rate_limit, RedisFixedWindowRateLimiter
 import redis.asyncio as redis
-from redis.exceptions import RedisError
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
+from redis.exceptions import AuthenticationError, ConnectionError as RedisConnectionError, RedisError, TimeoutError as RedisTimeoutError
 import demo
-from config import DEMO_MODE, REDIS_URL, ConfigError, validate_settings
+from config import DEMO_MODE, METRICS_TOKEN, PUBLIC_DEMO, REDIS_URL, ConfigError, validate_settings
 from cache import RedisResponseCache
 from auth import require_gateway_key
 from database import DATABASE_ERRORS, SessionLocal
-from db_models import UsageRecord, APIClient
+from db_models import UsageRecord, APIClient, DemoUsage
 from sqlalchemy import func, select
 from datetime import datetime, timezone
 from quota_lock import QuotaLock, client_quota_lock
 from circuit_breaker import CircuitOpenError
+import visitors
 from streaming import ChatStreamResponse, cached_stream_response
 from telemetry import (
     CACHE_LOOKUPS,
@@ -31,21 +37,72 @@ from telemetry import (
     record_stream_end
 )
 
+REDIS_WAIT_SECONDS = 30
+
+
+def connect_to_redis(url : str) -> redis.Redis:
+    """Free hosts may put an idle Redis to sleep, so allow it time to wake up."""
+    options = {
+        "decode_responses" : True,
+        "socket_connect_timeout" : 10,
+        # Waits about 5 seconds in total. A timeout isn't retried, because the
+        # command may have run: a lock taken twice would block its own client.
+        "retry" : Retry(
+            ExponentialBackoff(cap=2, base=0.25),
+            retries=4,
+            supported_errors=(RedisConnectionError,)
+        )
+    }
+
+    if not url.startswith("unix:"):
+        # Keep-alive packets would stop both services from ever going to sleep.
+        options["socket_keepalive"] = False
+
+    return redis.from_url(url, **options)
+
+
+async def wait_for_redis(redis_client : redis.Redis) -> None:
+    deadline = monotonic() + REDIS_WAIT_SECONDS
+    warned = False
+
+    while True:
+        try:
+            await redis_client.ping()
+            return
+        except RedisError as exc:
+            may_recover = isinstance(
+                exc, (RedisConnectionError, RedisTimeoutError)
+            ) and not isinstance(exc, AuthenticationError)
+
+            if not may_recover or monotonic() >= deadline:
+                raise ConfigError(
+                    f"Can't connect to Redis ({type(exc).__name__}). "
+                    "Check that it is running and that REDIS_URL is correct."
+                ) from None
+
+            if not warned:
+                logger.warning(
+                    "Can't reach Redis yet (%s). Trying for up to %s seconds.",
+                    type(exc).__name__,
+                    REDIS_WAIT_SECONDS
+                )
+                warned = True
+
+        await asyncio.sleep(0.5)
+
+
 async def check_connections(redis_client : redis.Redis) -> None:
     """Stop at startup if Redis or the database isn't ready to use."""
-    try:
-        await redis_client.ping()
-    except RedisError as exc:
-        raise ConfigError(
-            f"Can't connect to Redis ({type(exc).__name__}). "
-            "Check that it is running and that REDIS_URL is correct."
-        ) from None
+    await wait_for_redis(redis_client)
 
     try:
         async with SessionLocal() as session:
             # Naming every column also catches migrations that haven't been run.
             await session.execute(select(APIClient).limit(1))
             await session.execute(select(UsageRecord).limit(1))
+
+            if PUBLIC_DEMO:
+                await session.execute(select(DemoUsage).limit(1))
     except DATABASE_ERRORS as exc:
         reason = getattr(exc, "orig", None) or type(exc).__name__
         raise ConfigError(
@@ -63,10 +120,7 @@ async def lifespan(app: FastAPI):
         event_hooks={"request" : [demo.fail_if_groq_is_down]} if DEMO_MODE else None,
     )
 
-    redis_client = redis.from_url(
-        REDIS_URL,
-        decode_responses = True,
-    )
+    redis_client = connect_to_redis(REDIS_URL)
 
     app.state.rate_limiter = RedisFixedWindowRateLimiter(
         redis_client,
@@ -111,7 +165,7 @@ for error_type in DATABASE_ERRORS:
     app.add_exception_handler(error_type, database_error_handler)
 
 if DEMO_MODE:
-    demo.install(app)
+    demo.install(app, public=PUBLIC_DEMO)
 
 # Added last, so that it wraps everything else.
 app.add_middleware(TrackRequests)
@@ -123,9 +177,26 @@ def health():
 
 
 @app.get("/metrics")
-def metrics() -> Response:
-    """Totals for Prometheus. Like /health, this needs no key, so it must not
-    include anything about individual clients."""
+def metrics(request : Request) -> Response:
+    """Totals for Prometheus. This may be open to anyone, so it must not include
+    anything about individual clients."""
+    if METRICS_TOKEN:
+        sent = request.headers.get("Authorization", "")
+
+        if not secrets.compare_digest(
+            sent.encode(), f"Bearer {METRICS_TOKEN}".encode()
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid metrics token.",
+                headers={"WWW-Authenticate" : "Bearer"}
+            )
+    elif PUBLIC_DEMO:
+        raise HTTPException(
+            status_code=404,
+            detail="Metrics are off. Set METRICS_TOKEN to use them."
+        )
+
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -141,6 +212,9 @@ async def create_chat_completion(http_request: Request,
     trace = current_trace()
     trace.client_id = gateway_client.id
     trace.route = body.model
+
+    if visitors.is_visitor(gateway_client):
+        body = visitors.restrict(body)
 
     include_usage = body.stream_options is not None and body.stream_options.include_usage
     cache = http_request.app.state.response_cache
@@ -160,6 +234,9 @@ async def create_chat_completion(http_request: Request,
                 trace.cache = "miss"
                 CACHE_LOOKUPS.labels("miss").inc()
                 await check_token_quota(gateway_client)
+
+                if visitors.is_visitor(gateway_client):
+                    await visitors.count_prompt(http_request, demo.outage_requested())
 
                 if not body.stream:
                     return await complete_and_record(http_request, body, gateway_client)
@@ -273,7 +350,8 @@ async def complete_and_record(http_request : Request,
     """Call a model, then record usage and cache the answer."""
 
     with provider_errors_as_http(body):
-        result = await http_request.app.state.router.complete(body)
+        router = demo.router_for(http_request.app, gateway_client.id)
+        result = await router.complete(body)
 
     if result.usage is not None:
         await record_usage(gateway_client, result.model, result.usage)
@@ -292,7 +370,8 @@ async def stream_and_record(http_request : Request,
     lock released when the stream ends, whether or not it was completed."""
 
     with provider_errors_as_http(body):
-        stream = await http_request.app.state.router.stream(body)
+        router = demo.router_for(http_request.app, gateway_client.id)
+        stream = await router.stream(body)
 
     trace = current_trace()
     record_first_text(stream.provider)

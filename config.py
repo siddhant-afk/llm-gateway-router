@@ -26,7 +26,13 @@ OPENROUTER_CHAT_COMPLETIONS_URL = (
     "https://openrouter.ai/api/v1/chat/completions"
 )
 OPENROUTER_MODEL = _read("OPENROUTER_MODEL", "openrouter/free")
-DEMO_MODE = _read("DEMO_MODE", "false").lower() in {"true", "1", "yes", "on"}
+_demo_mode = _read("DEMO_MODE", "false").lower()
+PUBLIC_DEMO = _demo_mode == "public"
+DEMO_MODE = PUBLIC_DEMO or _demo_mode in {"true", "1", "yes", "on"}
+# The header in which the host's proxy sends the caller's address. Only set this
+# if the proxy always overwrites it, or callers could send any address they like.
+CLIENT_IP_HEADER = _read("CLIENT_IP_HEADER")
+METRICS_TOKEN = _read("METRICS_TOKEN")
 
 
 def _is_redis_url(url : str) -> bool:

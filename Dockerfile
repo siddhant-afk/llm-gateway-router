@@ -18,7 +18,6 @@ ENV DATABASE_URL=sqlite+aiosqlite:////data/gateway.db
 EXPOSE 8000
 
 HEALTHCHECK --interval=60s --timeout=3s --start-period=20s --start-interval=1s \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://localhost:{os.getenv(\"PORT\") or 8000}/health', timeout=2)"]
 
-# exec lets uvicorn receive stop signals directly.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "start.sh"]

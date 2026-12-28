@@ -253,3 +253,17 @@ def test_missing_fields_are_left_out(logs):
     log_event(logging.INFO, "example", present=1, missing=None)
 
     assert logs("example") == ["example present=1"]
+
+
+@pytest.mark.parametrize("sent, status", [
+    (None, 401), ("Bearer wrong", 401), ("s3cret", 401), ("Bearer s3cret\u00e9", 401),
+    ("Bearer s3cret", 200),
+])
+async def test_metrics_can_need_a_token(api, monkeypatch, sent, status):
+    monkeypatch.setattr(main, "METRICS_TOKEN", "s3cret")
+    headers = {"Authorization": sent.encode()} if sent else {}
+
+    response = await api.get("/metrics", headers=headers)
+
+    assert response.status_code == status
+    assert ("gateway_http_requests_total" in response.text) is (status == 200)

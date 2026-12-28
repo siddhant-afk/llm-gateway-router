@@ -108,6 +108,10 @@ progress, progress::-webkit-progress-bar { background: var(--line); border-radiu
 progress::-webkit-progress-value { background: var(--accent); border-radius: 3px; }
 progress::-moz-progress-bar { background: var(--accent); border-radius: 3px; }
 #history { margin-top: 20px; }
+#start { max-width: 620px; }
+#start p { margin: 0 0 12px; }
+#start p.error { margin: 12px 0 0; }
+#start p.error:empty { display: none; }
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
 th, td { text-align: left; padding: 8px 16px 8px 0; border-top: 1px solid var(--line); vertical-align: top; }
@@ -131,7 +135,15 @@ td.number, th.number { text-align: right; padding-right: 0; font-variant-numeric
     </div>
   </header>
 
-  <form class="panel" id="connect">
+  <form class="panel" id="start" hidden>
+    <h2>See how the gateway handles a request</h2>
+    <p class="small">Send a prompt, then simulate an outage at one AI provider and watch the gateway switch to another. There is a daily limit on prompts.</p>
+    <p class="muted small">Prompts are sent to AI models through Groq and OpenRouter, so leave out anything private. Answers can be wrong.</p>
+    <button>Start the demo</button>
+    <p class="error small" id="start-error" role="alert"></p>
+  </form>
+
+  <form class="panel" id="connect" hidden>
     <h2>Connect with a gateway key</h2>
     <p class="muted small">The key stays in this tab and is forgotten when you reload the page.</p>
     <div class="row">
@@ -199,25 +211,32 @@ td.number, th.number { text-align: right; padding-right: 0; font-variant-numeric
 "use strict";
 const $ = (id) => document.getElementById(id);
 const NAMES = { groq: "Groq", openrouter: "OpenRouter" };
+const isPublic = "public" in document.body.dataset;
 let key = "";
 let running = null;
 
 const seconds = (ms) => (ms < 100 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`);
 const headers = (extra) => ({ "X-Gateway-Key": key, ...extra });
 
+function duration(seconds) {
+  const [size, unit] = seconds > 5400 ? [3600, "hour"] : seconds > 90 ? [60, "minute"] : [1, "second"];
+  const count = Math.ceil(seconds / size);
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
 async function explain(response) {
-  const wait = response.headers.get("Retry-After");
+  const wait = Number(response.headers.get("Retry-After"));
   let detail = `The gateway returned status ${response.status}.`;
   try {
     const body = await response.json();
     if (typeof body.detail === "string") detail = body.detail;
   } catch { /* Keep the general message. */ }
-  return wait ? `${detail} You can send again in ${wait} seconds.` : detail;
+  return wait ? `${detail.replace(/ Try again later\.$/, "")} Try again in ${duration(wait)}.` : detail;
 }
 
 async function showQuota() {
   const response = await fetch("/v1/usage", { headers: headers() });
-  if (!response.ok) throw new Error(await explain(response));
+  if (!response.ok) throw Object.assign(new Error(await explain(response)), { status: response.status });
   const usage = await response.json();
   $("quota-text").textContent =
     `${usage.total_tokens.toLocaleString()} of ${usage.monthly_token_limit.toLocaleString()}`;
@@ -225,21 +244,56 @@ async function showQuota() {
   $("quota").hidden = false;
 }
 
+async function open(newKey) {
+  key = newKey;
+  await showQuota();
+  const models = await (await fetch("/v1/models", { headers: headers() })).json();
+  if (!models.data?.some((model) => model.id === "openrouter-free")) {
+    $("outage").disabled = true;
+    $("outage-note").textContent = "Set OPENROUTER_API_KEY to try this. There is no other provider to fall back to.";
+    $("outage-note").hidden = false;
+  }
+  $("start").hidden = $("connect").hidden = true;
+  $("app").hidden = false;
+  $("prompt").focus();
+}
+
+$(isPublic ? "start" : "connect").hidden = false;
+if (isPublic) $("prompt").maxLength = document.body.dataset.public;
+
+$("start").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  button.disabled = true;
+  $("start-error").textContent = "";
+  try {
+    // Reloading the page keeps the visitor's key, so it doesn't use up another.
+    const saved = sessionStorage.getItem("visitor-key");
+    if (saved) {
+      try {
+        return await open(saved);
+      } catch (error) {
+        if (error.status !== 401) throw error;
+      }
+    }
+    const response = await fetch("/demo/key", { method: "POST" });
+    if (!response.ok) throw new Error(await explain(response));
+    const created = (await response.json()).key;
+    sessionStorage.setItem("visitor-key", created);
+    await open(created);
+  } catch (error) {
+    $("start-error").textContent =
+      error instanceof TypeError ? "Can't reach the gateway. Wait a moment, then try again." : error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $("connect").addEventListener("submit", async (event) => {
   event.preventDefault();
-  key = $("key").value.trim();
   $("connect-error").textContent = "";
   try {
-    await showQuota();
-    const models = await (await fetch("/v1/models", { headers: headers() })).json();
-    if (!models.data?.some((model) => model.id === "openrouter-free")) {
-      $("outage").disabled = true;
-      $("outage-note").textContent = "Set OPENROUTER_API_KEY to try this. There is no other provider to fall back to.";
-      $("outage-note").hidden = false;
-    }
-    $("connect").hidden = true;
-    $("app").hidden = false;
-    $("prompt").focus();
+    await open($("key").value.trim());
   } catch (error) {
     key = "";
     $("connect-error").textContent =

@@ -54,3 +54,12 @@ class APIClient(Base):
         default= lambda : datetime.now(timezone.utc),
         nullable=False
     )
+
+
+class DemoUsage(Base):
+    """How much of the public demo's daily caps has been used."""
+    __tablename__ = "demo_usage"
+
+    day : Mapped[str] = mapped_column(String(10), primary_key=True)
+    kind : Mapped[str] = mapped_column(String(20), primary_key=True)
+    count : Mapped[int] = mapped_column(Integer, nullable=False)

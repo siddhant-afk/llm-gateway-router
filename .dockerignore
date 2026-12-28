@@ -5,6 +5,7 @@
 !demo.html
 !requirements.txt
 !alembic.ini
+!start.sh
 !migrations
 !providers
 !scripts

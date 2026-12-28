@@ -145,7 +145,7 @@ To also get token counts, send `"stream_options": {"include_usage": true}`. They
 | `GET /v1/models` | Available routes | Yes |
 | `GET /v1/usage` | This month's requests, tokens and remaining quota | Yes |
 | `GET /health` | Whether the API is running | No |
-| `GET /metrics` | Prometheus metrics | No |
+| `GET /metrics` | Prometheus metrics | Only `METRICS_TOKEN`, if set |
 
 ### Errors
 
@@ -170,9 +170,50 @@ python -m scripts.create_api_client --name demo --requests-per-minute 60
 DEMO_MODE=true uvicorn main:app
 ```
 
-Open `http://localhost:8000/demo` and enter the client's key. The outage switch needs `OPENROUTER_API_KEY`. After three simulated outages in a row, Groq's circuit breaker opens and it is skipped for 15 seconds, even with the switch off.
+Open `http://localhost:8000/demo` and enter the client's key. The outage switch needs `OPENROUTER_API_KEY`. After three simulated outages in a row, Groq's circuit breaker opens and Groq is skipped for 15 seconds. Each client has its own breakers during a simulated outage, so nobody else is affected.
 
-Keep demo mode off in production, because it lets any client trigger these outages.
+### Public demo
+
+With `DEMO_MODE=public`, visitors press a button instead of entering a key. Each gets a limited client, and shares your provider quotas within these limits:
+
+| Limit | Amount |
+|---|---|
+| New prompts from one address | 20 a day |
+| New visitors from one address | 10 an hour |
+| Prompts from everyone together | 80 a day |
+| Simulated outages from everyone together | 15 a day |
+| New visitors in total | 200 a day |
+| Prompt and answer length | 1,000 characters and 1,500 tokens |
+
+Repeated prompts answered from the cache don't count. The totals reset at midnight UTC, and are kept in the database so that they survive a restart. They suit the free plans of Groq and OpenRouter, and can be changed in `visitors.py`. Clients you create yourself aren't affected by them.
+
+Behind a proxy, set `CLIENT_IP_HEADER` to the header holding the visitor's address, such as `X-Real-IP`. Without it, all visitors share one address's allowance.
+
+## Deploying to Railway
+
+The public demo fits [Railway](https://railway.com)'s free plan, with two services in one project:
+
+1. **Redis:** a service from the image `redis:8-alpine`, named `redis`, with this start command. It keeps nothing on disk, and closes idle connections so that it can go to sleep:
+
+   ```bash
+   redis-server --save "" --timeout 60
+   ```
+
+2. **Gateway:** a service from this repository, with a volume mounted at `/data`, a public domain, and these variables:
+
+   | Variable | Value |
+   |---|---|
+   | `GROQ_API_KEY`, `OPENROUTER_API_KEY` | Your keys |
+   | `GROQ_MODEL`, `GROQ_FALLBACK_MODEL` | As in `.env.example` |
+   | `REDIS_URL` | `redis://redis.railway.internal:6379/0` |
+   | `DEMO_MODE` | `public` |
+   | `CLIENT_IP_HEADER` | `X-Real-IP` |
+   | `METRICS_TOKEN` | A long random value |
+   | `RAILWAY_RUN_UID` | `0` |
+
+`RAILWAY_RUN_UID` lets the container prepare the volume, which belongs to root. It then gives up root access before starting the gateway. Don't give Redis a public address, because it has no password.
+
+Free services sleep when idle, so the first visit takes longer. Redis forgets its data when it sleeps, which clears cached answers and the limits per address, but not the daily totals.
 
 ## Managing clients
 
@@ -200,7 +241,9 @@ Settings come from environment variables or `.env`. Environment variables win if
 | `OPENROUTER_MODEL` | No | Defaults to `openrouter/free`, which picks a free model at random. Models without `:free` in their ID cost money |
 | `REDIS_URL` | No | Defaults to `redis://localhost:6379/0` |
 | `DATABASE_URL` | No | Defaults to `sqlite+aiosqlite:///./gateway.db` |
-| `DEMO_MODE` | No | Set to `true` to enable the [demo page](#demo-page). Off by default |
+| `DEMO_MODE` | No | Set to `true` or `public` to enable the [demo page](#demo-page). Off by default |
+| `METRICS_TOKEN` | No | Token needed to read `/metrics`, sent as `Authorization: Bearer …`. Without it, `/metrics` is open, or off in a public demo |
+| `CLIENT_IP_HEADER` | No | Header holding the caller's address, used by the [public demo](#public-demo). Only set it if your proxy always overwrites it |
 | `GATEWAY_API_KEY` | No | Used only by `scripts/register_client.py`, to register a key you chose |
 
 ## How it works
@@ -240,6 +283,7 @@ flowchart TD
 | `cache.py` | Response cache |
 | `telemetry.py` | Logs and metrics |
 | `demo.py`, `demo.html` | Demo page and simulated outage |
+| `visitors.py` | Public demo clients and limits |
 | `config.py`, `database.py`, `db_models.py`, `migrations/` | Settings and storage |
 
 ## Monitoring
@@ -312,8 +356,7 @@ It needs a running Redis. It uses database 15 and stops if that isn't empty; `--
 - Usage of interrupted streams is an estimate, and can be lower than what the provider charges.
 - If saving usage fails, the client still gets its answer, but those tokens don't count towards its quota. They are written to the log.
 - Circuit breakers and metrics are kept in memory, so they reset on restart and are separate for each worker process.
-- `/metrics` needs no key and shows traffic levels and model names. Restrict access to it before making the gateway public.
-- The Docker setup is for trying the gateway on one computer. A public deployment also needs HTTPS in front of it.
+- The Compose setup is for trying the gateway on one computer. A public deployment also needs HTTPS in front of it, which hosts such as Railway provide.
 - Only SQLite has been tested. Another database needs its async driver installed, and the migrations checked first.
 
 ## Licence

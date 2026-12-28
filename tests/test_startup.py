@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from redis.exceptions import AuthenticationError
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -132,10 +133,68 @@ async def test_unreachable_redis_stops_startup(
     database, redis_client, redis_server, monkeypatch
 ):
     monkeypatch.setattr(main.redis, "from_url", lambda *a, **k: redis_client)
+    monkeypatch.setattr(main, "REDIS_WAIT_SECONDS", 0)
     redis_server.connected = False
 
     with pytest.raises(ConfigError, match="REDIS_URL"):
         await start()
+
+
+async def test_startup_waits_for_redis_to_wake_up(
+    database, redis_client, redis_server, monkeypatch
+):
+    monkeypatch.setattr(main.redis, "from_url", lambda *a, **k: redis_client)
+    redis_server.connected = False
+    asyncio.get_running_loop().call_later(
+        0.2, setattr, redis_server, "connected", True
+    )
+
+    async with asyncio.timeout(5):
+        await start()
+
+
+async def test_wrong_redis_password_is_reported_at_once(
+    database, redis_client, monkeypatch
+):
+    async def refuse():
+        raise AuthenticationError("wrong password")
+
+    monkeypatch.setattr(main.redis, "from_url", lambda *a, **k: redis_client)
+    monkeypatch.setattr(redis_client, "ping", refuse)
+
+    async with asyncio.timeout(5):
+        with pytest.raises(ConfigError, match="AuthenticationError"):
+            await start()
+
+
+async def test_redis_may_wake_up_during_a_request(unused_tcp_port):
+    async def answer(reader, writer):
+        while received := await reader.read(1000):
+            writer.write(b"+PONG\r\n" * received.count(b"*"))  # One per command.
+        writer.close()
+
+    client = main.connect_to_redis(f"redis://127.0.0.1:{unused_tcp_port}?protocol=2")
+    waiting = asyncio.create_task(client.ping())
+    await asyncio.sleep(0.2)
+    assert not waiting.done()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", unused_tcp_port)
+    async with asyncio.timeout(5):
+        assert await waiting
+    await client.aclose()
+    server.close()
+
+
+@pytest.mark.parametrize("url, keepalive", [
+    ("redis://localhost:6379/0", False),
+    ("rediss://localhost:6379/0", False),
+    ("unix:///tmp/redis.sock", None),
+])
+async def test_redis_connections_let_services_sleep(url, keepalive):
+    pool = main.connect_to_redis(url).connection_pool
+
+    pool.make_connection()  # Fails if the connection type rejects an option.
+    assert pool.connection_kwargs.get("socket_keepalive") is keepalive
 
 
 @pytest.mark.parametrize(

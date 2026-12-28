@@ -14,6 +14,8 @@ os.environ.update(
     REDIS_URL="redis://redis.invalid:6379/0",
     DATABASE_URL="sqlite+aiosqlite:///:memory:",
     DEMO_MODE="false",
+    CLIENT_IP_HEADER="",
+    METRICS_TOKEN="",
 )
 
 import asyncio

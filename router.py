@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 from collections.abc import Awaitable, Callable
 from itertools import groupby
@@ -80,10 +81,19 @@ class ModelRouter:
                 ("openrouter", OPENROUTER_MODEL)
             ]
 
-        self.circuit_breakers = {
+        self.circuit_breakers = self._new_breakers()
+
+    def _new_breakers(self) -> dict[str, CircuitBreaker]:
+        return {
             name : CircuitBreaker(failure_threshold=3, reset_timeout=15)
             for name in self.providers
         }
+
+    def with_own_breakers(self) -> "ModelRouter":
+        """The same router, except that failures on one don't affect the other."""
+        router = copy.copy(self)
+        router.circuit_breakers = self._new_breakers()
+        return router
 
     async def complete(
         self,

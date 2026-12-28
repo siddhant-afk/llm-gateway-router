@@ -6,6 +6,7 @@ services:
       # These replace any values in .env, which are meant for running locally.
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: sqlite+aiosqlite:////data/gateway.db
+      PORT: 8000
       DEMO_MODE: ${DEMO_MODE:-false}
     ports:
       # Only reachable from this computer, because /metrics needs no key.

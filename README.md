@@ -241,3 +241,7 @@ The tests use fake providers, a fake Redis and temporary databases, so they need
 - Circuit breakers and metrics are kept in memory, so they reset on restart and are separate for each worker process.
 - `/metrics` needs no key and shows traffic levels and model names. Restrict access to it before making the gateway public.
 - Only SQLite has been tested. Another database needs its async driver installed, and the migrations checked first.
+
+## Licence
+
+[MIT](LICENSE)
